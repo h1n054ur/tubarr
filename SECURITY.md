@@ -26,8 +26,15 @@ Tubarr is pre-alpha. Only the latest release and the `main` branch get security 
 
 ## Known accepted dependency risk
 
-Tubarr 0.1.1 uses SQLx 0.9.0 with libsqlite3-sys 0.37.0 and bundled SQLite 3.51.3, which remains affected by [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459). Opening a crafted database together with a sibling WAL file whose page size differs can expose process memory through query results.
+Tubarr 0.1.2 uses SQLx 0.9.0 with libsqlite3-sys 0.37.0 and bundled SQLite 3.51.3, which remains affected by [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459). Opening a crafted database together with a sibling WAL file whose page size differs can expose process memory through query results.
 
 This is an accepted risk, not a patched or unaffected library. Keep database and WAL files, their storage and backups trusted. Never restore untrusted database files. Normal mapping JSON imports contain metadata, not raw database uploads.
 
-The audit exception is limited to this advisory. A compatible official SQLx release that permits a fixed bundled SQLite dependency will allow the exception to be removed.
+This exception covers only this advisory. A compatible official SQLx release that permits a fixed bundled SQLite dependency will allow the exception to be removed.
+
+## Other audit exceptions
+
+These advisories are listed in `deny.toml` with the reasons below. None of them is an accepted risk to Tubarr's data.
+
+- [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), curve25519-dalek 4 (through openidconnect). The bug is in the AVX-512 backend, which the crate only compiles with a nightly compiler. Tubarr builds on stable Rust, so that code is not in the binary. The fix is on the 5.x line, which openidconnect does not use yet.
+- [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543), chrono, and [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542), humantime. Both are marked unmaintained, with no known vulnerability. chrono comes in through openidconnect and oauth2, humantime reads duration settings from your own config file.

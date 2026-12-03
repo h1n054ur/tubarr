@@ -1,7 +1,9 @@
 [package]
 name = "tubarr"
-version = "0.1.1"
+version = "0.1.2"
 description = "YouTube as a source for Sonarr and Radarr"
+homepage = "https://tubarr.com"
+documentation = "https://tubarr.com"
 publish = false
 edition.workspace = true
 license.workspace = true

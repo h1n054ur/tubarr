@@ -154,6 +154,8 @@ jobs:
             org.opencontainers.image.title=Tubarr
             org.opencontainers.image.description=YouTube as a source for Sonarr and Radarr
             org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.url=https://tubarr.com
+            org.opencontainers.image.documentation=https://tubarr.com
             org.opencontainers.image.version=${{ needs.notes.outputs.version }}
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -232,6 +234,8 @@ jobs:
             org.opencontainers.image.title=Tubarr
             org.opencontainers.image.description=YouTube as a source for Sonarr and Radarr
             org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.url=https://tubarr.com
+            org.opencontainers.image.documentation=https://tubarr.com
       - name: Create the multi-arch image
         working-directory: ${{ runner.temp }}/digests
         run: |

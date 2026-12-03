@@ -1,0 +1,53 @@
+---
+const features = [
+	{
+		title: 'Indexer and client',
+		body: 'Sonarr and Radarr see a Newznab indexer and a SABnzbd-style download client. Their usual path stays in place.',
+		icon: 'M4 6h16M4 12h10M4 18h7M18 10v8m-3-3 3 3 3-3',
+	},
+	{
+		title: 'Careful matching',
+		body: 'Each show names its own channels and title rules, with excludes and a minimum length to leave extras and short uploads out. When a match is unclear, Tubarr answers nothing and leaves a note.',
+		icon: 'M12 3 4.5 6v5.5c0 4.4 3 7.8 7.5 9.5 4.5-1.7 7.5-5.1 7.5-9.5V6ZM9 12l2 2 4-5',
+	},
+	{
+		title: 'Links and captions',
+		body: 'A grab writes a small .strm link. Available captions are written as .srt files, then Sonarr or Radarr imports both beside the title.',
+		icon: 'M7 3h7l4 4v14H7zM14 3v5h5M10 13h5M10 17h3',
+	},
+	{
+		title: 'Podcasts',
+		body: 'Podcast rules can match the running number in a title. Tubarr can also add an audio-only version for listening without the picture.',
+		icon: 'M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 5a7 7 0 0 1 14 0M8 18a4 4 0 0 1 8 0',
+	},
+	{
+		title: 'Web controls and sign-in',
+		body: 'The web UI lets you edit mappings and deal with unmatched uploads. Activity records and health details sit beside its settings. Sign-in can use OpenID Connect.',
+		icon: 'M4 5h16v14H4zM4 9h16M7 7h.01M10 7h.01M9 14h6M12 11v6',
+	},
+	{
+		title: 'Health and metrics',
+		body: 'The Health page shows the watcher and matcher, plus lookup and playback state. Optional Prometheus metrics are available at /metrics.',
+		icon: 'M4 19V9m5 10V5m5 14v-7m5 7V8',
+	},
+];
+---
+
+<section id="features" class="section section-tinted" aria-labelledby="features-title">
+	<div class="rail">
+		<div class="section-heading section-heading-center">
+			<p class="eyebrow">What it covers</p>
+			<h2 id="features-title">Small files, familiar tools.</h2>
+			<p>Tubarr handles the parts between finding an upload and pressing play.</p>
+		</div>
+		<ul class="feature-grid" role="list">
+			{features.map(({ title, body, icon }) => (
+				<li class="feature-card">
+					<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d={icon} /></svg>
+					<h3>{title}</h3>
+					<p>{body}</p>
+				</li>
+			))}
+		</ul>
+	</div>
+</section>

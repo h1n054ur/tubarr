@@ -11,7 +11,7 @@
   <img alt="Licence AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-FF5A4D?style=flat-square">
   <img alt="Status pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-1F2937?style=flat-square">
   <a href="https://github.com/h1n054ur/tubarr/releases"><img alt="Release" src="https://img.shields.io/github/v/release/h1n054ur/tubarr?style=flat-square"></a>
-  <a href="https://h1n054ur.github.io/tubarr/"><img alt="Docs" src="https://img.shields.io/badge/docs-h1n054ur.github.io%2Ftubarr-22D3EE?style=flat-square&labelColor=0B1220"></a>
+  <a href="https://tubarr.com/"><img alt="Docs" src="https://img.shields.io/badge/docs-tubarr.com-22D3EE?style=flat-square&labelColor=0B1220"></a>
 </p>
 
 ## What it does
@@ -31,7 +31,7 @@ flowchart TB
   play -->|"byte ranges"| yt
 ```
 
-Tubarr works with Jellyfin. It does not work with Plex, because Plex does not play `.strm` files. See [Which media servers work](https://h1n054ur.github.io/tubarr/setup/jellyfin/#which-media-servers-work). It is pre-alpha: it runs day to day, but config keys and APIs can still change between versions.
+Tubarr works with Jellyfin. It does not work with Plex, because Plex does not play `.strm` files. See [Which media servers work](https://tubarr.com/setup/jellyfin/#which-media-servers-work). It is pre-alpha: it runs day to day, but config keys and APIs can still change between versions.
 
 ## Screenshots
 
@@ -121,22 +121,22 @@ docker run -d --name tubarr -p 8480:8480 \
   ghcr.io/h1n054ur/tubarr:0.1
 ```
 
-On the first start, while no user exists, Tubarr logs a one-time setup code. Open `http://<host>:8480/`, enter the code and make the first administrator. Sonarr and Radarr also need an `api_key_file` in the config. The [install page](https://h1n054ur.github.io/tubarr/getting-started/install/) has the full Compose file and the memory limit, and the [first run page](https://h1n054ur.github.io/tubarr/getting-started/first-run/) explains the setup code.
+On the first start, while no user exists, Tubarr logs a one-time setup code. Open `http://<host>:8480/`, enter the code and make the first administrator. Sonarr and Radarr also need an `api_key_file` in the config. The [install page](https://tubarr.com/getting-started/install/) has the full Compose file and the memory limit, and the [first run page](https://tubarr.com/getting-started/first-run/) explains the setup code.
 
 ## Where it runs well
 
-A home connection works best. On a VPS or cloud host YouTube often answers with a bot check, and the docs page [Where to run it](https://h1n054ur.github.io/tubarr/operations/where-to-run/) shows how to point Tubarr's YouTube traffic at a proxy or a VPN container.
+A home connection works best. On a VPS or cloud host YouTube often answers with a bot check, and the docs page [Where to run it](https://tubarr.com/operations/where-to-run/) shows how to point Tubarr's YouTube traffic at a proxy or a VPN container.
 
 ## Docs
 
-Full documentation is at [https://h1n054ur.github.io/tubarr/](https://h1n054ur.github.io/tubarr/).
+Full documentation is at [https://tubarr.com/](https://tubarr.com/).
 
-- Getting started: [Install](https://h1n054ur.github.io/tubarr/getting-started/install/), [Quick start](https://h1n054ur.github.io/tubarr/getting-started/quick-start/), [First run](https://h1n054ur.github.io/tubarr/getting-started/first-run/)
-- Setup: [Configuration](https://h1n054ur.github.io/tubarr/setup/configuration/), [Sonarr and Radarr](https://h1n054ur.github.io/tubarr/setup/sonarr-and-radarr/), [Jellyfin](https://h1n054ur.github.io/tubarr/setup/jellyfin/), [Prowlarr](https://h1n054ur.github.io/tubarr/setup/prowlarr/)
-- Using Tubarr: [Mappings and matching](https://h1n054ur.github.io/tubarr/using/mappings-and-matching/), [Podcasts](https://h1n054ur.github.io/tubarr/using/podcasts/), [Pins and unmatched](https://h1n054ur.github.io/tubarr/using/pins-and-unmatched/)
-- Operations: [Sizing](https://h1n054ur.github.io/tubarr/operations/sizing/), [Where to run it](https://h1n054ur.github.io/tubarr/operations/where-to-run/), [Backups and upgrades](https://h1n054ur.github.io/tubarr/operations/backups-and-upgrades/), [Monitoring](https://h1n054ur.github.io/tubarr/operations/monitoring/), [Troubleshooting](https://h1n054ur.github.io/tubarr/operations/troubleshooting/)
-- Reference: [Admin API](https://h1n054ur.github.io/tubarr/reference/admin-api/)
-- About: [FAQ](https://h1n054ur.github.io/tubarr/about/faq/), [Privacy](https://h1n054ur.github.io/tubarr/about/privacy/), [Terms](https://h1n054ur.github.io/tubarr/about/terms/)
+- Getting started: [Install](https://tubarr.com/getting-started/install/), [Quick start](https://tubarr.com/getting-started/quick-start/), [First run](https://tubarr.com/getting-started/first-run/)
+- Setup: [Configuration](https://tubarr.com/setup/configuration/), [Sonarr and Radarr](https://tubarr.com/setup/sonarr-and-radarr/), [Jellyfin](https://tubarr.com/setup/jellyfin/), [Prowlarr](https://tubarr.com/setup/prowlarr/)
+- Using Tubarr: [Mappings and matching](https://tubarr.com/using/mappings-and-matching/), [Podcasts](https://tubarr.com/using/podcasts/), [Pins and unmatched](https://tubarr.com/using/pins-and-unmatched/)
+- Operations: [Sizing](https://tubarr.com/operations/sizing/), [Where to run it](https://tubarr.com/operations/where-to-run/), [Backups and upgrades](https://tubarr.com/operations/backups-and-upgrades/), [Monitoring](https://tubarr.com/operations/monitoring/), [Troubleshooting](https://tubarr.com/operations/troubleshooting/)
+- Reference: [Admin API](https://tubarr.com/reference/admin-api/)
+- About: [FAQ](https://tubarr.com/about/faq/), [Privacy](https://tubarr.com/about/privacy/), [Terms](https://tubarr.com/about/terms/)
 
 ## Terms and personal use
 
@@ -148,7 +148,7 @@ Whoever runs an instance is responsible for following YouTube's terms and the la
 
 It is meant for personal use: one person or one household watching shows and films that official channels publish in full and free on YouTube. It is not meant for public instances, for serving people outside your home, or for anything commercial. Public instances are not supported.
 
-The [terms page](https://h1n054ur.github.io/tubarr/about/terms/) also lists what it does not do (no DRM or paywall bypass, no Google account unless you give it one, no telemetry). This is not legal advice.
+The [terms page](https://tubarr.com/about/terms/) also lists what it does not do (no DRM or paywall bypass, no Google account unless you give it one, no telemetry). This is not legal advice.
 
 ## Contributing, security and licence
 

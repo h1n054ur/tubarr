@@ -1,0 +1,21 @@
+---
+import BrandMark from './BrandMark.astro';
+---
+
+<a href="/" class="tubarr-site-title" aria-label="Tubarr home">
+	<BrandMark />
+</a>
+
+<style>
+	.tubarr-site-title {
+		--brand-width: 8.75rem;
+		display: flex;
+		align-items: center;
+		flex: 0 1 auto;
+		min-width: 0;
+		text-decoration: none;
+	}
+	@media (max-width: 24rem) {
+		.tubarr-site-title { --brand-width: 7.5rem; }
+	}
+</style>

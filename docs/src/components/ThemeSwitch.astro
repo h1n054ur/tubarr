@@ -1,0 +1,50 @@
+---
+interface Props { id: string }
+const { id } = Astro.props;
+const options = [
+	{ value: 'auto', label: 'System theme', icon: 'M4 5h16v10H4zM2 19h20M9 15v4M15 15v4' },
+	{ value: 'light', label: 'Light theme', icon: 'M12 4V2m0 20v-2m8-8h2M2 12h2m13.66-5.66 1.41-1.41M4.93 19.07l1.41-1.41m0-11.32L4.93 4.93m14.14 14.14-1.41-1.41M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10Z' },
+	{ value: 'dark', label: 'Dark theme', icon: 'M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z' },
+];
+---
+
+<fieldset class="theme-switch" data-theme-switch hidden>
+	<legend class="visually-hidden">Colour theme</legend>
+	{options.map(({ value, label, icon }) => (
+		<label class="theme-option" title={label}>
+			<input type="radio" name={`colour-theme-${id}`} value={value} aria-label={label} />
+			<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={icon} /></svg>
+		</label>
+	))}
+</fieldset>
+
+<script>
+	const key = 'starlight-theme';
+	const media = matchMedia('(prefers-color-scheme: dark)');
+	const read = () => {
+		try { return localStorage.getItem(key) || 'auto'; }
+		catch { return 'auto'; }
+	};
+	const apply = (choice: string) => {
+		const dark = choice === 'dark' || (choice === 'auto' && media.matches);
+		document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+	};
+	const sync = (choice: string) => {
+		for (const root of document.querySelectorAll<HTMLFieldSetElement>('[data-theme-switch]')) {
+			const radio = root.querySelector<HTMLInputElement>(`input[value="${choice}"]`);
+			if (radio) radio.checked = true;
+		}
+	};
+	for (const root of document.querySelectorAll<HTMLFieldSetElement>('[data-theme-switch]')) {
+		sync(read());
+		root.hidden = false;
+		root.addEventListener('change', (event) => {
+			const choice = (event.target as HTMLInputElement).value;
+			try { localStorage.setItem(key, choice === 'auto' ? '' : choice); }
+			catch {}
+			apply(choice);
+			sync(choice);
+		});
+	}
+	media.addEventListener('change', () => { if (read() === 'auto') apply('auto'); });
+</script>

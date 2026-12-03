@@ -1,12 +1,12 @@
-# Builds the docs site in docs/ (Astro Starlight) and publishes it to GitHub Pages. Pages must be set to
-# "GitHub Actions" as its source in the repository settings. The site URL and base path are set in docs/astro.config.mjs.
-name: Docs
+# The docs moved to https://tubarr.com (a Cloudflare Worker deployed from the private repo's release tags). This
+# workflow keeps the old GitHub Pages address alive as a redirect: every page under /tubarr/ sends the reader to the
+# same path on tubarr.com. Pages must stay set to "GitHub Actions" as its source in the repository settings.
+name: Docs redirect
 
 on:
   push:
     branches: [main]
     paths:
-      - "docs/**"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -22,20 +22,30 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: docs
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          # Same Bun that wrote docs/bun.lock, so --frozen-lockfile agrees with it.
-          bun-version: 1.4.2
-      - run: bun install --frozen-lockfile
-      - run: bun run build
+      - name: Redirect pages
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <title>Tubarr docs moved to tubarr.com</title>
+          <link rel="canonical" href="https://tubarr.com/">
+          <script>
+          location.replace('https://tubarr.com' + location.pathname.replace(/^\/tubarr(?=\/|$)/, '') + location.search + location.hash);
+          </script>
+          <meta http-equiv="refresh" content="0; url=https://tubarr.com/">
+          </head>
+          <body><p>The Tubarr docs are now at <a href="https://tubarr.com/">tubarr.com</a>.</p></body>
+          </html>
+          HTML
+          cp site/index.html site/404.html
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: docs/dist
+          path: site
 
   deploy:
     needs: build

@@ -183,7 +183,7 @@ public_url = "http://tubarr.example.lan:8480"
 # po_token_url = "http://bgutil:4416"   # a bgutil PO token HTTP server
 # plugin_dir = "/opt/yt-dlp-plugins"    # the image ships the matching bgutil plugin here
 # cookies_file = "/run/secrets/youtube_cookies"  # a spare account only, never written back. Google
-#                                       # can flag or close it, see https://h1n054ur.github.io/tubarr/about/terms/
+#                                       # can flag or close it, see https://tubarr.com/about/terms/
 # sticky_for = "1h"                     # after the PO token step works, lookups start there this long (cookies are never sticky)
 # min_height = 720                      # a fallback answer below this video height counts as failed
 
@@ -196,7 +196,7 @@ public_url = "http://tubarr.example.lan:8480"
 
 # Optional notices: the canary failing and recovering, cookies use, yt-dlp and deno updates, grabs
 # (one notice per 10 minutes) and a daily unmatched digest. Set a Discord webhook, or a JSON
-# webhook URL with its token, not both. See https://h1n054ur.github.io/tubarr/setup/configuration/#notify for the JSON body.
+# webhook URL with its token, not both. See https://tubarr.com/setup/configuration/#notify for the JSON body.
 [notify]
 # discord_webhook_file = "/run/secrets/discord_webhook"   # a file holding a Discord webhook URL.
 #                                                         # Tubarr posts each notice as a card
@@ -261,7 +261,7 @@ public_url = "http://tubarr.example.lan:8480"
 # merge_retry = "30s"                              # first wait for Jellyfin's scan, doubled each time
 # merge_attempts = 7                               # looks before a merge is given up on
 
-# Optional, off by default. A Prometheus endpoint at /metrics (see https://h1n054ur.github.io/tubarr/operations/monitoring/).
+# Optional, off by default. A Prometheus endpoint at /metrics (see https://tubarr.com/operations/monitoring/).
 # [metrics]
 # enabled = true
 # token_file = "/run/secrets/metrics_token"   # the scraper sends it as Authorization: Bearer. Without

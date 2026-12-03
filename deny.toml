@@ -21,6 +21,16 @@ ignore = [
     # Crafted database and sibling WAL files can expose process memory. Normal mapping JSON
     # imports are metadata, not raw database uploads. See SECURITY.md for the accepted risk.
     { id = "RUSTSEC-2026-0459", reason = "SQLite: accepted risk with trusted database and WAL files pending a compatible official SQLx fix" },
+    # curve25519-dalek 4 comes in through openidconnect (ed25519-dalek). The bug is in the AVX-512
+    # backend, which the crate only compiles on a nightly compiler (cfg `nightly` from its build
+    # script). Tubarr builds on stable, so the serial or AVX2 backend is used. The fix is on the 5.x
+    # line, which openidconnect does not use yet. Drop this once it moves on.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: affected AVX-512 backend is nightly-only, Tubarr builds on stable" },
+    # chrono comes in through openidconnect and oauth2 for token timestamps, humantime through
+    # humantime-serde for duration settings in the config. Both are marked unmaintained, with no
+    # known vulnerability and no maintained drop-in release. Revisit when either has a replacement.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no known vulnerability, used only through openidconnect and oauth2" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained, no known vulnerability, parses durations from the operator's own config" },
 ]
 
 [licenses]

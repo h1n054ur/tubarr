@@ -1,0 +1,18 @@
+// The docs site, built by Astro into ./dist and served as static assets. The account comes from
+// CLOUDFLARE_ACCOUNT_ID in CI. www.tubarr.com redirects to the apex in worker.js.
+{
+  "name": "tubarr-docs",
+  "compatibility_date": "2026-12-01",
+  "main": "./worker.js",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "tubarr.com", "custom_domain": true },
+    { "pattern": "www.tubarr.com", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  }
+}

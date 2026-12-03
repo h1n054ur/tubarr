@@ -1,0 +1,32 @@
+---
+import darkLogo from '../assets/tubarr-logo-horizontal-dark-notagline.svg';
+import lightLogo from '../assets/tubarr-logo-horizontal-light-notagline.svg';
+---
+
+<span class="brand-mark" aria-hidden="true">
+	<img class="brand-logo brand-logo-light" src={lightLogo.src} width="854" height="276" alt="" />
+	<img class="brand-logo brand-logo-dark" src={darkLogo.src} width="854" height="276" alt="" />
+</span>
+
+<style>
+	.brand-mark {
+		display: inline-grid;
+		align-items: center;
+		width: var(--brand-width, 9rem);
+		min-width: 0;
+		aspect-ratio: 854 / 276;
+	}
+	.brand-logo {
+		grid-area: 1 / 1;
+		display: block;
+		width: 100%;
+		height: auto;
+	}
+	.brand-logo-dark { display: none; }
+	:global(html[data-theme='dark']) .brand-logo-light { display: none; }
+	:global(html[data-theme='dark']) .brand-logo-dark { display: block; }
+	@media (prefers-color-scheme: dark) {
+		:global(html:not([data-theme])) .brand-logo-light { display: none; }
+		:global(html:not([data-theme])) .brand-logo-dark { display: block; }
+	}
+</style>

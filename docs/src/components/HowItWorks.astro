@@ -1,0 +1,46 @@
+---
+const steps = [
+	{
+		title: 'Official YouTube channel',
+		body: 'Full episodes or films from the channels you name.',
+		icon: 'M4 6.5h16v11H4zM10 9l5 3-5 3Z',
+	},
+	{
+		title: 'Tubarr matches it',
+		body: 'Per-show rules connect the upload to the right Sonarr episode or Radarr film.',
+		icon: 'm5 12 4 4L19 6M4 5h5M15 19h5',
+	},
+	{
+		title: 'Sonarr or Radarr grabs it',
+		body: 'Sonarr or Radarr imports a small .strm file and captions as .srt.',
+		icon: 'M7 3h7l4 4v14H7zM14 3v5h5M10 13h5M10 17h5',
+	},
+	{
+		title: 'Jellyfin plays it',
+		body: 'Tubarr joins the YouTube video and audio tracks into one MP4 on demand.',
+		icon: 'M4 6h16v12H4zM10 9l5 3-5 3Z',
+	},
+];
+---
+
+<section id="how-it-works" class="section" aria-labelledby="flow-title">
+	<div class="rail">
+		<div class="section-heading">
+			<p class="eyebrow">How it works</p>
+			<h2 id="flow-title">From an official channel to your library.</h2>
+			<p>Tubarr sits between the tools you already use. It looks for a clear match first and leaves playback until you ask for it.</p>
+		</div>
+		<ol class="flow" role="list">
+			{steps.map(({ title, body, icon }, index) => (
+				<li class="flow-step">
+					<div class="flow-top">
+						<span class="flow-number">{index + 1}</span>
+						<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d={icon} /></svg>
+					</div>
+					<h3>{title}</h3>
+					<p>{body}</p>
+				</li>
+			))}
+		</ol>
+	</div>
+</section>

@@ -1,6 +1,19 @@
 # Changelog
 
-All notable changes to Tubarr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [semantic versioning](https://semver.org), on 0.x until 1.0 (see [the upgrade docs](https://h1n054ur.github.io/tubarr/operations/backups-and-upgrades/#versions)).
+All notable changes to Tubarr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [semantic versioning](https://semver.org), on 0.x until 1.0 (see [the upgrade docs](https://tubarr.com/operations/backups-and-upgrades/#versions)).
+
+## [0.1.2] - 2026-12-03
+
+### Changed
+
+- The documentation moved to [tubarr.com](https://tubarr.com/). The old GitHub Pages address now forwards every page to the same page on tubarr.com.
+- Links in the README, the example config, the contributing guide and this changelog point to tubarr.com.
+- The image labels and the crate metadata name tubarr.com as the project homepage.
+
+### Security
+
+- url 2.5.9 (RUSTSEC-2026-0592), zip 9.0.5 (RUSTSEC-2026-0548) and pin-project-lite 0.2.19 (0.2.17 was yanked).
+- Three new audit exceptions with their reasons in SECURITY.md: curve25519-dalek's AVX-512 backend is not built on stable Rust, and chrono and humantime are unmaintained with no known vulnerability.
 
 ## [0.1.1] - 2026-11-12
 
@@ -72,8 +85,8 @@ The first public release. It covers everything built so far.
 - An optional Prometheus endpoint, `/metrics`, for lookups, plays, first byte times, the matcher, the arrs and memory, behind a token.
 - A Docker image running as uid 1000, built for amd64 and arm64 and published to GHCR, tagged `X.Y.Z`, `X.Y` and `latest`.
 - A demo mode with seeded data.
-- Measured memory figures ([sizing page](https://h1n054ur.github.io/tubarr/operations/sizing/)) and a 1g memory limit in the compose example.
-- A copy of the database before an upgrade migrates it, the newest 3 kept (`[backup]`), and a docs page on what to back up and how to go back to an older version ([backups and upgrades page](https://h1n054ur.github.io/tubarr/operations/backups-and-upgrades/)).
+- Measured memory figures ([sizing page](https://tubarr.com/operations/sizing/)) and a 1g memory limit in the compose example.
+- A copy of the database before an upgrade migrates it, the newest 3 kept (`[backup]`), and a docs page on what to back up and how to go back to an older version ([backups and upgrades page](https://tubarr.com/operations/backups-and-upgrades/)).
 - Mapping export and import, with their rules, aliases and pins, after a dry run (Settings, or the admin API).
 - An optional `[network]` proxy, set with `proxy` or `proxy_file` (http, https, socks5 or socks5h), for hosts whose own address YouTube answers with a bot check. It carries YouTube traffic only: yt-dlp, channel feeds, channel pages, thumbnails, the `/play` relay and captions. Sonarr, Radarr, Jellyfin, notices, sign-in, drafts lookups and the yt-dlp and deno downloads do not use it, and the proxy's user name and password are never shown.
 - The clients that go straight out ignore the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables, so a proxy that Docker sets for every container does not catch them.

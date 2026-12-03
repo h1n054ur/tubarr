@@ -86,7 +86,7 @@ The hosted release job uploads only the selected sanitized evidence folder on fa
 
 State and work live under `$XDG_STATE_HOME/tubarr/e2e`, or `$HOME/.local/state/tubarr/e2e` when XDG state home is unset or relative. Application directories must be owned by you with mode 0700, and lifecycle files use mode 0600. Overlapping runs and `down` during an active run fail promptly with exit 75. A retained run also blocks a new start. `KEEP=1` retains a run only once the driver has started, including a driver failure, not a setup failure or interruption. After KEEP or an abrupt exit, use `e2e/run.sh down` to recover. Cleanup checks every resource's ownership before removing any, and keeps state if cleanup fails so you can retry. It never reads the old temporary state file. The offline harness checks above do not replace the real end-to-end check, which is worth running for changes to the indexer, download client, grab or `/play` code.
 
-`scripts/soak/run.sh [workers] [minutes]` is a short soak on the demo stack, described under [Monitoring](https://h1n054ur.github.io/tubarr/operations/monitoring/).
+`scripts/soak/run.sh [workers] [minutes]` is a short soak on the demo stack, described under [Monitoring](https://tubarr.com/operations/monitoring/).
 
 ## Layout
 
