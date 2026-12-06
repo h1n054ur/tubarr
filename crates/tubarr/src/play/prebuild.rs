@@ -306,7 +306,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             return Ok(());
         }
         self.gate.wait(Lane::Background).await;
-        let resolved = self.resolver.resolve(id).await?;
+        let resolved = self.resolver.resolve_mapped(id).await?;
         self.read_part(&resolved, Lane::Background).await?;
         Ok(())
     }

@@ -492,7 +492,11 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                 false
             }
         };
-        match db.play_egress_with(ids, unix_now(), configured).await {
+        let pool = self.egresses.names();
+        match db
+            .play_egress_with(ids, unix_now(), configured, &pool)
+            .await
+        {
             Ok(Some(lists)) => Ok(lists),
             Ok(None) => {
                 tracing::debug!(
@@ -656,8 +660,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// The sizes of a part's two source files, from a one-byte read of each.
     async fn probe(&self, part: &Resolved) -> Result<Sizes, FetchError> {
         let (video, audio) = tokio::try_join!(
-            self.fetch(&part.egress, &part.video, 0, 0),
-            self.fetch(&part.egress, &part.audio, 0, 0)
+            self.fetch(&part.meta.id, &part.egress, &part.video, 0, 0),
+            self.fetch(&part.meta.id, &part.egress, &part.audio, 0, 0)
         )?;
         Ok(Sizes {
             video: video.1,
@@ -776,7 +780,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         format: &StreamFormat,
         lane: Lane,
     ) -> Result<TrackData, PlayError> {
-        let (index, size) = self.read_index(egress, format, lane).await?;
+        let (index, size) = self.read_index(video_id, egress, format, lane).await?;
         let table = self
             .read_table(video_id, egress, format, &index, lane)
             .await?;
@@ -828,7 +832,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             .map(|(span, frags)| async move {
                 self.gate.wait(lane).await;
                 let bytes = self
-                    .get_range(egress, format, span.start, span.end - 1)
+                    .get_range(video_id, egress, format, span.start, span.end - 1)
                     .await?;
                 Ok::<_, PlayError>((span.start, frags, bytes))
             })
@@ -847,7 +851,9 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                         requests += 1;
                         self.gate.wait(lane).await;
                         let end = f.offset + size as u64 - 1;
-                        let moof = self.get_range(egress, format, f.offset, end).await?;
+                        let moof = self
+                            .get_range(video_id, egress, format, f.offset, end)
+                            .await?;
                         bmff::parse_moof(&moof, f.offset, defaults)?
                     }
                 };
@@ -884,6 +890,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// The index of a source file and its size as googlevideo reports it.
     async fn read_index(
         &self,
+        video_id: &str,
         egress: &EgressName,
         format: &StreamFormat,
         lane: Lane,
@@ -892,7 +899,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let mut want = self.config.probe_bytes;
         loop {
             self.gate.wait(lane).await;
-            let (head, size) = self.fetch(egress, format, 0, want - 1).await?;
+            let (head, size) = self.fetch(video_id, egress, format, 0, want - 1).await?;
             match TrackIndex::parse(&head)? {
                 Parsed::Index(index) => return Ok((index, size)),
                 Parsed::NeedBytes(n) if n > want && n <= MAX_HEAD_BYTES => want = n,
@@ -940,17 +947,19 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// the end of a small file); fragment reads check the length themselves.
     async fn get_range(
         &self,
+        video_id: &str,
         egress: &EgressName,
         format: &StreamFormat,
         start: u64,
         end: u64,
     ) -> Result<Bytes, FetchError> {
-        Ok(self.fetch(egress, format, start, end).await?.0)
+        Ok(self.fetch(video_id, egress, format, start, end).await?.0)
     }
 
     /// [`Self::get_range`] with the size of the whole file, from the answer's Content-Range.
     async fn fetch(
         &self,
+        video_id: &str,
         egress: &EgressName,
         format: &StreamFormat,
         start: u64,
@@ -965,11 +974,21 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                 request = request.header(name, value);
             }
         }
-        let mut response = request
+        let mut response = match request
             .header(header::RANGE, format!("bytes={start}-{end}"))
             .send()
             .await
-            .map_err(|e| FetchError::Other(e.without_url().to_string()))?;
+        {
+            Ok(response) => response,
+            Err(e) => {
+                if e.is_connect() || e.is_timeout() {
+                    self.resolver
+                        .media_connection_failed(video_id, egress, &format.url)
+                        .await;
+                }
+                return Err(FetchError::Other(e.without_url().to_string()));
+            }
+        };
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
             s if is_refusal(s) => return Err(FetchError::Refused(s)),
@@ -1033,12 +1052,15 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             }
             Ok(())
         };
-        let bytes = match self.fetch(&part.egress, &pick(part), f.offset, end).await {
+        let bytes = match self
+            .fetch(&key.0, &part.egress, &pick(part), f.offset, end)
+            .await
+        {
             Err(FetchError::Refused(status)) => {
                 tracing::info!(video_id = %key.0, %status, "stream URL refused, looking the video up again");
                 let fresh = self.refreshed(part, &prepared.lists[f.part]).await?;
                 let (bytes, size) = self
-                    .fetch(&fresh.egress, &pick(&fresh), f.offset, end)
+                    .fetch(&key.0, &fresh.egress, &pick(&fresh), f.offset, end)
                     .await?;
                 resized(size)?;
                 self.swap_part(current, f.part, fresh);

@@ -95,7 +95,7 @@ pub async fn fetch(
     let lookup = tokio::spawn({
         let resolver = resolver.clone();
         let video_id = video_id.to_owned();
-        async move { resolver.resolve(&video_id).await }
+        async move { resolver.resolve_mapped(&video_id).await }
     });
     let resolved = match timeout_at(deadline, lookup).await {
         Ok(Ok(Ok(resolved))) => resolved,
@@ -117,6 +117,11 @@ pub async fn fetch(
         tracing::info!(video_id, languages = ?config.languages, "no captions in the wanted languages");
         return Vec::new();
     }
+    let client = resolver
+        .egresses()
+        .get(&resolved.egress)
+        .filter(|egress| !egress.name.is_default())
+        .map_or(client, |egress| &egress.client);
     let headers = request_headers(&resolved.video);
     let downloads = chosen.into_iter().map(|(lang, track)| {
         let headers = headers.clone();

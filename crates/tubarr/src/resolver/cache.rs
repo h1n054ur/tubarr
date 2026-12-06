@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::Resolved;
+use crate::egress::EgressName;
 
 /// Storage for resolved lookups. The in-memory one lives here, the database one is
 /// [`Db`](crate::store::Db).
@@ -23,6 +24,14 @@ pub trait ResolveCache: Send + Sync {
         resolved: Resolved,
         now: SystemTime,
         valid_until: SystemTime,
+    ) -> impl Future<Output = ()> + Send;
+
+    /// Drops the cached streams if they still contain the failed URL on this egress.
+    fn discard_stream(
+        &self,
+        video_id: &str,
+        egress: &EgressName,
+        url: &str,
     ) -> impl Future<Output = ()> + Send;
 }
 
@@ -89,6 +98,15 @@ impl ResolveCache for MemoryCache {
         let mut entries = self.lock();
         entries.retain(|_, (_, until)| *until > now);
         entries.insert(resolved.meta.id.clone(), (resolved, valid_until));
+    }
+
+    async fn discard_stream(&self, video_id: &str, egress: &EgressName, url: &str) {
+        let mut entries = self.lock();
+        if entries.get(video_id).is_some_and(|(hit, _)| {
+            &hit.egress == egress && (hit.video.url == url || hit.audio.url == url)
+        }) {
+            entries.remove(video_id);
+        }
     }
 }
 

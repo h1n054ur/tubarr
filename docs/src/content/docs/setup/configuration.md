@@ -349,7 +349,7 @@ Tubarr ignores the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` envir
 
 ### `[[network.egress]]`
 
-Add one entry for each named proxy. A registered video can use these names in its playback list. Every background lookup uses `default`, as do plays of released videos without an active registration.
+Add one entry for each named proxy. Registered videos use their own playback lists. Matcher lookups and plays of mapped videos use the pool, with `default` first and then the named egresses in config order. Tubarr reuses an egress that already worked for the video.
 
 | Key | Type | What it does |
 |---|---|---|

@@ -267,15 +267,18 @@ impl Db {
         ids: &[String],
         now: i64,
     ) -> Result<Option<Vec<Vec<EgressName>>>, StoreError> {
-        self.play_egress_with(ids, now, |_| true).await
+        self.play_egress_with(ids, now, |_| true, &[EgressName::default()])
+            .await
     }
 
-    /// The same lookup with the caller's current configuration applied to each registration.
+    /// Routes registered parts through their configured list and released parts through
+    /// `released_egresses`, using the same snapshot that admits the request.
     pub(crate) async fn play_egress_with(
         &self,
         ids: &[String],
         now: i64,
         configured: impl Fn(&EgressName) -> bool,
+        released_egresses: &[EgressName],
     ) -> Result<Option<Vec<Vec<EgressName>>>, StoreError> {
         #[derive(sqlx::FromRow)]
         struct PlayRow {
@@ -303,7 +306,7 @@ impl Db {
                     let egress: Vec<_> = parse_names(names.0).filter(&configured).collect();
                     return (!egress.is_empty()).then_some(egress);
                 }
-                row.released.then(|| vec![EgressName::default()])
+                row.released.then(|| released_egresses.to_vec())
             })
             .collect())
     }

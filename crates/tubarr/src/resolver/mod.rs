@@ -9,6 +9,7 @@ mod ytdlp;
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -18,7 +19,10 @@ use std::{
 
 use serde::Serialize;
 
-use tokio::sync::OnceCell;
+use tokio::{
+    sync::{OnceCell, watch},
+    time::Instant,
+};
 
 pub use cache::{CachePolicy, MemoryCache, ResolveCache};
 pub use fallback::{Fallback, FallbackStats, PoToken, Step, StepCounts, Sticky, StickyStatus};
@@ -158,6 +162,25 @@ impl ResolveError {
         )
     }
 
+    fn is_transport_failure(&self) -> bool {
+        match self {
+            Self::Timeout(_) => true,
+            Self::Failed { message, .. } => {
+                let message = message.to_ascii_lowercase();
+                [
+                    "connection refused",
+                    "connection reset",
+                    "connection timed out",
+                    "unable to connect to proxy",
+                    "network is unreachable",
+                ]
+                .iter()
+                .any(|reason| message.contains(reason))
+            }
+            _ => false,
+        }
+    }
+
     pub fn needs_fallback(&self) -> bool {
         self.is_throttle()
             || matches!(self, Self::Failed { message, .. } if message.to_lowercase().contains("sign in"))
@@ -196,9 +219,79 @@ fn replaces(stale: &Resolved, hit: &Resolved) -> bool {
 /// Wall clock used for cache validity, replaceable in tests.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
-type Flight = Arc<OnceCell<Result<Resolved, ResolveError>>>;
+type Flight = Arc<SharedLookup>;
+
+#[derive(Default)]
+struct SharedLookup {
+    result: OnceCell<Result<Resolved, ResolveError>>,
+    pause_until: watch::Sender<Option<Instant>>,
+}
+
+impl SharedLookup {
+    async fn resolve(
+        &self,
+        lookup: impl Future<Output = Result<Resolved, ResolveError>>,
+        max_wait: Option<Duration>,
+    ) -> Result<Resolved, ResolveError> {
+        let result = self.result.get_or_init(|| lookup);
+        let Some(max_wait) = max_wait else {
+            return result.await.clone();
+        };
+        let mut pauses = self.pause_until.subscribe();
+        tokio::select! {
+            biased;
+            result = result => result.clone(),
+            wait = async {
+                loop {
+                    let until = *pauses.borrow_and_update();
+                    if let Some(wait) =
+                        until.map(|until| until.saturating_duration_since(Instant::now()))
+                        && wait > max_wait
+                    {
+                        break wait;
+                    }
+                    pauses.changed().await.expect("the shared lookup holds the sender");
+                }
+            } => Err(ResolveError::Busy(wait)),
+        }
+    }
+}
+
+/// Clears the published pause when the token arrives or the flight owner is cancelled.
+struct WaitingOnPause<'a>(&'a watch::Sender<Option<Instant>>);
+
+impl Drop for WaitingOnPause<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
+async fn acquire(entry: &EgressEntry, lane: Lane, flight: Option<&SharedLookup>) {
+    let _waiting = flight.and_then(|flight| {
+        let status = entry.limiter.status();
+        status.paused_for?;
+        flight
+            .pause_until
+            .send_replace(Some(Instant::now() + status.next_in));
+        Some(WaitingOnPause(&flight.pause_until))
+    });
+    entry.limiter.acquire_in(lane).await;
+}
 
 const MAX_LAST_WORKED: usize = 10_000;
+
+enum EgressPreference {
+    Worked(EgressName),
+    Failed(EgressName),
+}
+
+impl EgressPreference {
+    fn name(&self) -> &EgressName {
+        match self {
+            Self::Worked(name) | Self::Failed(name) => name,
+        }
+    }
+}
 
 fn flight_key(video_id: &str, egress: &[EgressName]) -> String {
     let names: Vec<_> = egress.iter().map(EgressName::as_str).collect();
@@ -206,11 +299,12 @@ fn flight_key(video_id: &str, egress: &[EgressName]) -> String {
 }
 
 fn next_egress<'a>(
-    entries: &mut impl Iterator<Item = &'a EgressEntry>,
+    entries: &mut &[&'a EgressEntry],
     max_wait: Option<Duration>,
 ) -> Result<&'a EgressEntry, ResolveError> {
     let mut retry_after: Option<Duration> = None;
-    for entry in entries {
+    let mut candidate = None;
+    for (index, &entry) in entries.iter().enumerate() {
         if let Some(max_wait) = max_wait {
             let wait = entry.limiter.play_next_in();
             if wait > max_wait {
@@ -218,6 +312,14 @@ fn next_egress<'a>(
                 continue;
             }
         }
+        if entries.len() == 1 || entry.limiter.status().paused_for.is_none() {
+            candidate = Some((index, entry));
+            break;
+        }
+        candidate.get_or_insert((index, entry));
+    }
+    if let Some((index, entry)) = candidate {
+        *entries = &entries[index + 1..];
         return Ok(entry);
     }
     match retry_after {
@@ -232,7 +334,7 @@ fn next_egress<'a>(
 /// Resolves video ids through the cache, the rate limiter and yt-dlp.
 pub struct Resolver<C> {
     egresses: Arc<Egresses>,
-    last_worked: Mutex<HashMap<String, EgressName>>,
+    last_worked: Mutex<HashMap<String, EgressPreference>>,
     cache: C,
     policy: CachePolicy,
     /// How long every lookup is held after YouTube answers with a 429 or a bot check.
@@ -384,6 +486,12 @@ impl<C: ResolveCache> Resolver<C> {
             .await
     }
 
+    /// The shared lookup for mapped videos in the matcher and grab pipeline.
+    pub(crate) async fn resolve_mapped(&self, video_id: &str) -> Result<Resolved, ResolveError> {
+        self.resolve_through(video_id, &self.egresses.names(), Lane::Background)
+            .await
+    }
+
     /// Resolve through the given egresses. Concurrent calls for the same id and list share one
     /// yt-dlp lookup. If the caller that started it goes away, the next waiter takes over.
     pub async fn resolve_through(
@@ -406,7 +514,7 @@ impl<C: ResolveCache> Resolver<C> {
     }
 
     /// Ahead of queued background lookups. Returns Busy when every allowed egress would wait
-    /// longer than `max_wait` and no lookup is already running for this id and list.
+    /// longer than `max_wait` to start, or a shared pool lookup is paused beyond that budget.
     pub async fn resolve_for_play_through(
         &self,
         video_id: &str,
@@ -439,9 +547,11 @@ impl<C: ResolveCache> Resolver<C> {
         let key = flight_key(video_id, egress);
         let flight = self.flight(&key, &entries, max_wait)?;
         let result = flight
-            .get_or_init(|| self.lookup(video_id, egress, &entries, None, lane, max_wait))
-            .await
-            .clone();
+            .resolve(
+                self.lookup(video_id, egress, None, lane, max_wait, &flight),
+                max_wait,
+            )
+            .await;
         self.land(&key, &flight);
         result
     }
@@ -460,17 +570,51 @@ impl<C: ResolveCache> Resolver<C> {
             .collect();
         let last_worked = self.last_worked.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = last_worked.get(video_id)
-            && let Some(index) = entries.iter().position(|entry| &entry.name == last)
+            && let Some(index) = entries.iter().position(|entry| &entry.name == last.name())
         {
-            entries[..=index].rotate_right(1);
+            match last {
+                EgressPreference::Worked(_) => entries[..=index].rotate_right(1),
+                EgressPreference::Failed(_) => entries[index..].rotate_left(1),
+            }
         }
         entries
+    }
+
+    fn remember_egress(&self, video_id: &str, preference: EgressPreference) {
+        let mut last_worked = self.last_worked.lock().unwrap_or_else(|e| e.into_inner());
+        if let EgressPreference::Failed(name) = &preference
+            && last_worked
+                .get(video_id)
+                .is_some_and(|last| last.name() != name)
+        {
+            return;
+        }
+        if last_worked.len() >= MAX_LAST_WORKED
+            && !last_worked.contains_key(video_id)
+            && let Some(old) = last_worked.keys().next().cloned()
+        {
+            last_worked.remove(&old);
+        }
+        last_worked.insert(video_id.to_owned(), preference);
+    }
+
+    /// The stream could not connect. A later lookup can choose a different exit.
+    pub(crate) async fn media_connection_failed(
+        &self,
+        video_id: &str,
+        egress: &EgressName,
+        url: &str,
+    ) {
+        if self.egresses.has_alternates() {
+            self.remember_egress(video_id, EgressPreference::Failed(egress.clone()));
+            self.cache.discard_stream(video_id, egress, url).await;
+        }
     }
 
     fn flight(
         &self,
         key: &str,
-        entries: &[&EgressEntry],
+        mut entries: &[&EgressEntry],
         max_wait: Option<Duration>,
     ) -> Result<Flight, ResolveError> {
         let mut flights = self.lock_flights();
@@ -478,7 +622,7 @@ impl<C: ResolveCache> Resolver<C> {
             return Ok(flight.clone());
         }
         if max_wait.is_some() {
-            next_egress(&mut entries.iter().copied(), max_wait)?;
+            next_egress(&mut entries, max_wait)?;
         }
         Ok(flights.entry(key.to_owned()).or_default().clone())
     }
@@ -523,24 +667,27 @@ impl<C: ResolveCache> Resolver<C> {
         let key = flight_key(video_id, egress);
         let flight = self.flight(&key, &entries, Some(max_wait))?;
         let result = flight
-            .get_or_init(|| {
+            .resolve(
                 self.lookup(
                     video_id,
                     egress,
-                    &entries,
                     Some(stale),
                     Lane::Play,
                     Some(max_wait),
-                )
-            })
-            .await
-            .clone();
+                    &flight,
+                ),
+                Some(max_wait),
+            )
+            .await;
         self.land(&key, &flight);
         result
     }
 
     /// Removes a finished flight unless a newer one has taken its place.
     fn land(&self, key: &str, flight: &Flight) {
+        if !flight.result.initialized() {
+            return;
+        }
         let mut flights = self.lock_flights();
         if flights.get(key).is_some_and(|f| Arc::ptr_eq(f, flight)) {
             flights.remove(key);
@@ -551,10 +698,10 @@ impl<C: ResolveCache> Resolver<C> {
         &self,
         video_id: &str,
         egress: &[EgressName],
-        entries: &[&EgressEntry],
         stale: Option<&Resolved>,
         lane: Lane,
         max_wait: Option<Duration>,
+        flight: &SharedLookup,
     ) -> Result<Resolved, ResolveError> {
         // A flight that finished between our cache miss and joining the map has filled the cache.
         if let Some(hit) = self.cached_in(video_id, egress).await
@@ -563,7 +710,8 @@ impl<C: ResolveCache> Resolver<C> {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        self.fresh(video_id, entries, lane, max_wait)
+        let entries = self.ordered_egresses(video_id, egress);
+        self.fresh(video_id, &entries, lane, max_wait, Some(flight))
             .await
             .map(|(resolved, _)| resolved)
             .map_err(|f| f.error)
@@ -579,6 +727,7 @@ impl<C: ResolveCache> Resolver<C> {
             &[self.egresses.default_entry()],
             Lane::Background,
             None,
+            None,
         )
         .await
         .map(|(_, step)| step)
@@ -588,14 +737,15 @@ impl<C: ResolveCache> Resolver<C> {
     async fn fresh(
         &self,
         video_id: &str,
-        entries: &[&EgressEntry],
+        mut entries: &[&EgressEntry],
         lane: Lane,
         max_wait: Option<Duration>,
+        flight: Option<&SharedLookup>,
     ) -> Result<(Resolved, Step), ProbeFailure> {
         let multiple_egresses = entries.len() > 1;
-        let mut entries = entries.iter().copied();
+        let waiting = flight.filter(|_| multiple_egresses && lane == Lane::Background);
         let mut entry = next_egress(&mut entries, max_wait)?;
-        entry.limiter.acquire_in(lane).await;
+        acquire(entry, lane, waiting).await;
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let result = loop {
@@ -640,7 +790,7 @@ impl<C: ResolveCache> Resolver<C> {
             }
             tracing::info!(video_id, from = %entry.name, to = %next.name, %kind, "trying the next egress");
             entry = next;
-            entry.limiter.acquire_in(lane).await;
+            acquire(entry, lane, waiting).await;
         };
         METRICS.lookup_seconds.observe(started.elapsed());
         match result {
@@ -648,15 +798,7 @@ impl<C: ResolveCache> Resolver<C> {
                 resolved.egress = entry.name.clone();
                 self.egresses.record_success(&entry.name, unix_now());
                 if multiple_egresses {
-                    let mut last_worked =
-                        self.last_worked.lock().unwrap_or_else(|e| e.into_inner());
-                    if last_worked.len() >= MAX_LAST_WORKED
-                        && !last_worked.contains_key(video_id)
-                        && let Some(old) = last_worked.keys().next().cloned()
-                    {
-                        last_worked.remove(&old);
-                    }
-                    last_worked.insert(video_id.to_owned(), entry.name.clone());
+                    self.remember_egress(video_id, EgressPreference::Worked(entry.name.clone()));
                 }
 
                 let now = self.now();
@@ -673,6 +815,9 @@ impl<C: ResolveCache> Resolver<C> {
             Err(failure) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 let e = &failure.error;
+                if multiple_egresses && e.is_transport_failure() {
+                    self.remember_egress(video_id, EgressPreference::Failed(entry.name.clone()));
+                }
                 if e.is_settled() {
                     let until = self.now() + self.settled_for;
                     self.settled

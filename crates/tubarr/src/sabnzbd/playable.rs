@@ -15,7 +15,7 @@ pub(super) async fn check(state: &AppState, video_ids: &str) -> Option<String> {
         let lookup = tokio::spawn({
             let resolver = state.resolver.clone();
             let id = id.clone();
-            async move { resolver.resolve(&id).await }
+            async move { resolver.resolve_mapped(&id).await }
         });
         match tokio::time::timeout(budget, lookup).await {
             Ok(Ok(Ok(_))) => {

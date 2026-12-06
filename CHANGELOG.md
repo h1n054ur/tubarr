@@ -4,6 +4,13 @@ All notable changes to Tubarr are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Fixed
+
+- Episodes and films from mapped channels now try every configured egress when a video is blocked in the default egress's country or refused through a proxy, the same way registered videos do. Plays, grabs and captions reuse the egress that worked.
+- A paused egress no longer holds up a lookup while another egress is ready, and an egress whose media connection fails is moved to the back of the list for that video.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

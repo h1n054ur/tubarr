@@ -13,8 +13,8 @@
 //! Radarr, or when it cannot be read, films are left as they are.
 //!
 //! Videos waiting on their duration get a resolver lookup here, a few per run, oldest first, and
-//! never while YouTube has the limiter paused. Nothing else looks videos up for matching. Their
-//! height is assumed from the config (`assumed_height`) until a lookup for a grab or a play gives
+//! never while YouTube has every egress paused. Nothing else looks videos up for matching.
+//! Their height is assumed from the config (`assumed_height`) until a lookup for a grab or a play gives
 //! the real one, which the next run writes to the release.
 //!
 //! A run leaves a mapping alone when nothing it reads changed since its last run: a digest of the
@@ -433,7 +433,7 @@ impl ShowMatcher {
             if made >= budget {
                 break;
             }
-            if self.resolver.limiter().status().paused_for.is_some() {
+            if self.resolver.egresses().all_paused() {
                 tracing::info!(
                     "YouTube has lookups paused, metadata lookups wait for the next run"
                 );
@@ -486,8 +486,8 @@ impl ShowMatcher {
         Ok((made, playable))
     }
 
-    /// Looks up `video_ids` in order until `budget` lookups are made or the limiter pauses,
-    /// skipping any looked up within [`LOOKUP_RETRY`]. Returns the lookups made and how many
+    /// Looks up `video_ids` in order until `budget` lookups are made or every egress pauses.
+    /// Skips any looked up within [`LOOKUP_RETRY`]. Returns the lookups made and how many
     /// found the video playable and unplayable.
     async fn look_up_each(
         &self,
@@ -499,7 +499,7 @@ impl ShowMatcher {
             if made >= budget {
                 break;
             }
-            if self.resolver.limiter().status().paused_for.is_some() {
+            if self.resolver.egresses().all_paused() {
                 break;
             }
             if !self.claim_lookup(&video_id) {
@@ -518,7 +518,7 @@ impl ShowMatcher {
     /// One resolver lookup that records what it learned: the metadata of a playable video, or the
     /// mark on one that cannot play.
     async fn look_up(&self, video_id: &str) -> Result<Looked, StoreError> {
-        match self.resolver.resolve(video_id).await {
+        match self.resolver.resolve_mapped(video_id).await {
             Ok(resolved) => {
                 // The resolver keeps it only when the streams last long enough to cache.
                 self.db.store_video(&resolved, unix_now()).await?;

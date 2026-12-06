@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use tubarr::{
     arr::ArrConnections,
     config::Config,
+    egress::Egresses,
     matcher::{Metadata, ShowMatcher},
     newznab::Release,
     ratelimit::{RateLimitConfig, RateLimiter},
@@ -57,9 +58,14 @@ fn fake_ytdlp(dir: &Path) -> PathBuf {
     let path = dir.join("yt-dlp");
     let script = format!(
         "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nid=\"${{last##*v=}}\"\n\
-         echo \"$id\" >> '{log}'\nsed \"s/VIDEO_ID/$id/\" '{json}'\n",
+         echo \"$id\" >> '{log}'\n\
+         proxy=\"${{ALL_PROXY%/}}\"\nport=\"${{proxy##*:}}\"\n\
+         refusal='{dir}/refusal-'\"$port\"\n\
+         if [ -f \"$refusal\" ]; then cat \"$refusal\" >&2; exit 1; fi\n\
+         sed \"s/VIDEO_ID/$id/\" '{json}'\n",
         log = dir.join("calls.log").display(),
         json = json.display(),
+        dir = dir.display(),
     );
     support::install_executable(&path, script.as_bytes());
     path
@@ -180,12 +186,22 @@ async fn matcher_for(
     lookups: u32,
     matcher: &str,
 ) -> (ShowMatcher, Arc<Resolver<Db>>) {
+    matcher_for_with_network(db, dir, lookups, matcher, "").await
+}
+
+async fn matcher_for_with_network(
+    db: &Db,
+    dir: &Path,
+    lookups: u32,
+    matcher: &str,
+    network: &str,
+) -> (ShowMatcher, Arc<Resolver<Db>>) {
     let key = dir.join("sonarr.key");
     std::fs::write(&key, "0123456789abcdef0123456789abcdef").unwrap();
     let config = Config::from_toml(&format!(
         "public_url = \"http://tubarr.test:8480\"\n\
          [sonarr]\nurl = \"{}\"\napi_key_file = \"{}\"\n\
-         [matcher]\nlookups_per_run = {lookups}\n{matcher}\n",
+         [matcher]\nlookups_per_run = {lookups}\n{matcher}\n{network}\n",
         fake_sonarr().await,
         key.display()
     ))
@@ -195,11 +211,9 @@ async fn matcher_for(
         burst: 100,
         max_jitter: Duration::ZERO,
     }));
-    let resolver = Arc::new(Resolver::new(
-        YtDlp::new(fake_ytdlp(dir)),
-        limiter,
-        db.clone(),
-    ));
+    let ytdlp = YtDlp::new(fake_ytdlp(dir));
+    let egresses = Arc::new(Egresses::new(&config, limiter.clone(), &ytdlp).unwrap());
+    let resolver = Arc::new(Resolver::new(ytdlp, limiter, db.clone()).with_egresses(egresses));
     let matcher = ShowMatcher::new(
         db.clone(),
         resolver.clone(),
@@ -326,6 +340,50 @@ async fn a_run_releases_every_monitored_episode_and_fills_missing_metadata() {
     assert_eq!(again.lookups, 0);
     assert_eq!(calls(s.dir.path()).len(), 3);
     assert_eq!(released(&s).await.len(), 3);
+}
+
+#[tokio::test]
+async fn mapped_lookup_falls_back_in_config_order() {
+    let s = setup(1).await;
+    let id = "kmkt-ep0002";
+    let network = r#"
+[network]
+proxy = "http://127.0.0.1:7"
+
+[[network.egress]]
+name = "uk"
+proxy = "http://127.0.0.1:8"
+
+[[network.egress]]
+name = "de"
+proxy = "http://127.0.0.1:9"
+"#;
+    let (matcher, _) = matcher_for_with_network(&s.db, s.dir.path(), 1, "", network).await;
+    std::fs::write(
+        s.dir.path().join("refusal-7"),
+        format!("ERROR: [youtube] {id}: The uploader has not made this video available in your country\n"),
+    )
+    .unwrap();
+    seen(
+        &s.db,
+        id,
+        "Kabhi Main Kabhi Tum Episode 2 | ARY Digital",
+        AIRED + DAY + 16 * 3600,
+        None,
+    )
+    .await;
+
+    let summary = matcher.run_once().await.unwrap();
+
+    assert_eq!(summary.lookups, 1);
+    assert_eq!(calls(s.dir.path()), [id, id]);
+    assert_eq!(released(&s).await, [(1, 2, id.to_owned(), 720)]);
+    let cached =
+        s.db.cached_resolved(id, tubarr::store::unix_now())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(cached.egress.as_str(), "uk");
 }
 
 #[tokio::test]

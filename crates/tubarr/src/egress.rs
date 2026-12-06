@@ -230,6 +230,16 @@ impl Egresses {
         self.entries.iter().find(|entry| &entry.name == name)
     }
 
+    pub(crate) fn has_alternates(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    pub(crate) fn all_paused(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|entry| entry.limiter.status().paused_for.is_some())
+    }
+
     /// The names in config order, `default` first.
     pub fn names(&self) -> Vec<EgressName> {
         self.entries

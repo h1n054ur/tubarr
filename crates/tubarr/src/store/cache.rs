@@ -280,6 +280,22 @@ impl ResolveCache for Db {
             tracing::warn!(video_id = %resolved.meta.id, error = %e, "cannot write the resolve cache");
         }
     }
+
+    async fn discard_stream(&self, video_id: &str, egress: &EgressName, url: &str) {
+        if let Err(e) = sqlx::query(
+            "DELETE FROM resolve_cache WHERE video_id = ?1
+             AND coalesce(json_extract(formats, '$.egress'), 'default') = ?2
+             AND ?3 IN (json_extract(formats, '$.video.url'), json_extract(formats, '$.audio.url'))",
+        )
+        .bind(video_id)
+        .bind(egress.as_str())
+        .bind(url)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(video_id, error = %e, "cannot discard failed streams from the resolve cache");
+        }
+    }
 }
 
 fn unix_secs(t: SystemTime) -> i64 {
