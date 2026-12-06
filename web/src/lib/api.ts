@@ -227,6 +227,8 @@ export interface Grab {
 export type ActivityEvent =
   | { kind: 'search'; at: number; function: string; query: string; results: number }
   | { kind: 'play'; at: number; video_ids: string; client: string | null; status: number }
+  | { kind: 'stream_refused'; at: number; video_id: string; status: number; stage: 'header' | 'sample_table' | 'chunk' }
+  | { kind: 'egress_fallback'; at: number; video_id: string; from: string; refusal: 'geo' | 'proxy' | 'bot'; to: string | null }
   | {
       kind: 'arr_push'
       at: number

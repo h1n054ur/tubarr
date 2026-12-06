@@ -75,6 +75,8 @@ public_url = "http://tubarr.example.lan:8480"
 # max_streams = 8                       # plays streaming at once, sized for a 1 GiB container (about
 #                                       # 65 MB each). Past it a play answers 503 with Retry-After.
 #                                       # 0 sets no cap
+# stream_reads_per_second = 30          # requests a second to one YouTube stream file (1 to 100).
+#                                       # YouTube refuses a file read at about 100 a second
 
 # Captions written next to each .strm as <release>.<code>.srt.
 [subtitles]

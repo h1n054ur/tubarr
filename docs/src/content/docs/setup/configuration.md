@@ -99,6 +99,7 @@ The `/play` endpoint Jellyfin reads.
 | `index_max_idle` | duration | `"180days"` | a sample table not used for this long is removed. `"0s"` keeps them however old |
 | `max_builds` | number | `2` | first plays that may read their sample tables at the same time. More wait for a turn, and plays of the same video share one read. 1 to 8 |
 | `max_streams` | number | `8` | plays that may stream at the same time. One more answers 503 with `Retry-After: 5`. 0 sets no cap |
+| `stream_reads_per_second` | number | `30` | requests a second to any one YouTube stream file. YouTube refuses reads at about 100 requests a second, so keep it well below that. 1 to 100 |
 
 ## `[subtitles]`
 

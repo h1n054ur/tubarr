@@ -267,6 +267,9 @@ impl Harness {
         );
         let config = PlayConfig {
             prebuild_retry: Duration::from_millis(20),
+            // The 401 tests refuse a URL that already served reads, which is waited out as a
+            // rate refusal before the fresh lookup (#59). Keep that wait short here.
+            rate_refusal_wait: Duration::from_millis(10),
             ..PlayConfig::default()
         };
         let mut state = PlayState::new(resolver, config, None).unwrap();

@@ -9,6 +9,8 @@ import { Pager } from '../components/Pager'
 import { Stacked, Table, Td, Th } from '../components/Table'
 import { oneOf, useFilters, useListParams } from '../lib/urlState'
 
+const stageLabels = { header: 'the header', sample_table: 'the sample table', chunk: 'a chunk' }
+
 function eventDetail(e: ActivityEvent) {
   if (e.kind === 'search') return { what: `${e.function}: ${e.query || 'no terms'}`, result: `${e.results} results` }
   if (e.kind === 'arr_push')
@@ -16,12 +18,20 @@ function eventDetail(e: ActivityEvent) {
       what: `pushed to ${e.app}: ${e.release}`,
       result: e.reasons.length > 0 ? `${e.outcome}: ${e.reasons.join('; ')}` : e.outcome,
     }
+  if (e.kind === 'stream_refused')
+    return { what: e.video_id, result: `YouTube refused ${e.status} at ${stageLabels[e.stage]}` }
+  if (e.kind === 'egress_fallback') {
+    const refusal = `YouTube refused the lookup on ${e.from} (${e.refusal})`
+    return { what: e.video_id, result: e.to ? `${refusal}, tried ${e.to}` : refusal }
+  }
   return { what: e.video_ids, result: `${e.status}${e.client ? ` · ${e.client}` : ''}` }
 }
 
 function eventTone(e: ActivityEvent) {
   if (e.kind === 'search') return 'cyan'
   if (e.kind === 'play') return 'green'
+  if (e.kind === 'stream_refused') return 'red'
+  if (e.kind === 'egress_fallback') return 'yellow'
   return e.outcome === 'failed' || e.outcome === 'rejected' ? 'red' : 'yellow'
 }
 
@@ -30,7 +40,7 @@ function eventTone(e: ActivityEvent) {
 // page 1 of its own list only.
 const filters = {
   category: oneOf(['tv', 'movies']),
-  kind: oneOf(['search', 'play', 'arr_push'], '', { resetsPage: 'events_page' }),
+  kind: oneOf(['search', 'play', 'arr_push', 'stream_refused', 'egress_fallback'], '', { resetsPage: 'events_page' }),
 }
 
 function kept(retentionSecs: number) {
@@ -190,7 +200,7 @@ export function ActivityPage() {
 
           <div className="mt-12 sm:flex sm:items-end">
             <div className="sm:flex-auto">
-              <h2 className="text-sm font-semibold text-ink">Searches, pushes and plays</h2>
+              <h2 className="text-sm font-semibold text-ink">Events</h2>
               {events.data && <p className="mt-1 text-sm text-muted">{kept(events.data.retention_secs)}</p>}
             </div>
             <div className="mt-4 sm:mt-0 sm:ml-16">
@@ -204,6 +214,8 @@ export function ActivityPage() {
                   { value: 'search', label: 'Searches' },
                   { value: 'play', label: 'Plays' },
                   { value: 'arr_push', label: 'Arr pushes' },
+                  { value: 'stream_refused', label: 'Stream refusals' },
+                  { value: 'egress_fallback', label: 'Egress fallbacks' },
                 ]}
               />
             </div>
@@ -215,7 +227,7 @@ export function ActivityPage() {
           )}
           {events.data && events.data.total === 0 ? (
             <div className="mt-4">
-              <EmptyState title="Nothing yet" text="Searches and play starts show here as they happen." />
+              <EmptyState title="Nothing yet" text="Events appear here as Tubarr handles requests." />
             </div>
           ) : events.data ? (
             <Table

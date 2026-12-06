@@ -80,7 +80,7 @@ Jellyfin shows a playback error, or the episode never starts. Tubarr answers eac
 | 451 | the video is blocked in your country | nothing to fix on Tubarr's side |
 | 503, with `Retry-After` | YouTube is throttling lookups, the lookup queue is full, or `[play] max_streams` plays (8 by default) are already streaming | wait and play again. See [YouTube lookups fail](#youtube-lookups-fail). If it happens whenever many people watch at once, raise `max_streams` (see [Sizing](../sizing/)) |
 | 504 | yt-dlp did not finish in time | try again. If it keeps happening, see below |
-| 502 | yt-dlp failed, or YouTube's stream changed under the play | try again. The log says which |
+| 502 | yt-dlp failed, YouTube refused a stream read, or the stream changed during play | try again. The log says which. If YouTube refused the stream and the play failed, the Activity page shows the status and stage |
 
 If nothing reaches Tubarr at all (no play on the Activity page), Jellyfin or the client cannot reach `public_url`. Run `curl -I <public_url>/healthz` from inside Jellyfin's container.
 

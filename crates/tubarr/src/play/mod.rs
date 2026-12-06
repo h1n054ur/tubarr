@@ -6,9 +6,9 @@
 //! The header comes from memory. Building it takes every moof of both source files, read once per
 //! video and kept on disk ([`table`]). The sample data is fetched from YouTube as the response
 //! streams, one source fragment's data at a time, and kept in a byte-bounded LRU, because ffmpeg's
-//! probing and seeking ask for the same small ranges again and again. When YouTube starts refusing
-//! the stream URLs (401, 403 or 410: expired, bound to another IP, or replaced by a re-encode) the
-//! lookup is refreshed once, for the part being read.
+//! probing and seeking ask for the same small ranges again and again. Reads of each stream URL are
+//! spaced out. A 401 shortly after a successful read pauses that URL and retries the same range.
+//! If the retries run out or the URL is dead, the lookup is refreshed once for the part being read.
 //!
 //! A play that starts at the header of a file built from an old lookup first checks its URLs with
 //! a one-byte read of each source, so dead URLs are looked up again before the player holds the
@@ -22,6 +22,7 @@
 //! other id gets a 404 before a lookup or a table file, so the endpoint is no YouTube relay.
 
 pub mod bmff;
+mod pace;
 pub mod parts;
 pub mod prebuild;
 pub mod table;
@@ -52,10 +53,13 @@ use bytes::Bytes;
 use futures_util::{StreamExt, future::try_join_all, stream};
 use lru::LruCache;
 use serde::Serialize;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
-    activity::PlayEgresses,
+    activity::{Activity, ActivityLog, PlayEgresses, StreamStage},
     egress::{EgressName, Egresses},
     metrics::METRICS,
     network::{self, OutboundProxy},
@@ -64,6 +68,7 @@ use crate::{
     store::{Db, unix_now},
 };
 use bmff::BmffError;
+use pace::Pacer;
 use parts::PartsError;
 use prebuild::{PlayGate, Prebuilds};
 use table::TrackTable;
@@ -108,6 +113,17 @@ pub struct PlayConfig {
     /// Responses streaming sample data at once. A `GET` past it answers 503 with a `Retry-After`.
     /// 0 sets no cap.
     pub max_streams: usize,
+    /// Reads per second of one stream URL. 0 disables pacing.
+    /// At 43/s, 130 clean reads put the trip window under 101/43 = 2.35 s. At 30/s about 71 reads
+    /// fit in that window, about 30% below the trip and just above the 27/s run of 429 clean reads.
+    /// A table of 430 fragments takes about 14 s on its first play.
+    pub stream_reads_per_second: u32,
+    /// Time to let a rate refusal clear. The trip window is under 2.35 s, and the same URL served
+    /// reads again a few seconds after tripping.
+    pub rate_refusal_wait: Duration,
+    /// Retries of the same range after a rate refusal. The two waits budget 6 s per read before
+    /// a fresh lookup, within the half minute a player waits for its first byte.
+    pub rate_refusal_retries: u32,
 }
 
 impl Default for PlayConfig {
@@ -121,6 +137,9 @@ impl Default for PlayConfig {
             prebuild_retry: Duration::from_secs(10 * 60),
             max_builds: 2,
             max_streams: 8,
+            stream_reads_per_second: 30,
+            rate_refusal_wait: Duration::from_secs(3),
+            rate_refusal_retries: 2,
         }
     }
 }
@@ -137,8 +156,9 @@ const MOOF_PROBE: u64 = 16 * 1024;
 const MOOF_GAP: u64 = 512 * 1024;
 /// Largest joined moof read.
 const MOOF_SPAN: u64 = 8 * 1024 * 1024;
-/// Moof reads in flight at once, per source file.
-const MOOF_READS: usize = 16;
+/// Moof reads in flight per source file. The pacer sets the rate. Eight reads keep 30/s going
+/// up to about 260 ms per read (the UK exit took about 200 ms). More would wait at the pacer.
+const MOOF_READS: usize = 8;
 /// The `Retry-After` of a play refused because `max_streams` responses are already streaming.
 const STREAMS_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long googlevideo URLs live: their `expire=` is this long after the lookup.
@@ -152,8 +172,12 @@ const STALE_AFTER: Duration = Duration::from_secs(3600);
 pub enum PlayError {
     #[error(transparent)]
     Resolve(#[from] ResolveError),
-    #[error("YouTube refused the stream even after a fresh lookup")]
-    Expired,
+    #[error("YouTube refused the stream ({status} at the {stage}) even after a fresh lookup")]
+    Expired {
+        video_id: String,
+        status: StatusCode,
+        stage: StreamStage,
+    },
     #[error("the fresh lookup offers different formats than the stream being played")]
     FormatsChanged,
     #[error("upstream: {0}")]
@@ -176,12 +200,21 @@ impl From<BuildError> for PlayError {
     }
 }
 
-/// Why an upstream read failed. A refusal is told apart because it means the URL is dead and a
-/// fresh lookup is needed.
+/// Why an upstream read failed. A refusal signals that a fresh lookup is needed.
 #[derive(Debug)]
 enum FetchError {
     Refused(StatusCode),
     Other(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("media egress {0} is no longer configured")]
+struct UnknownMediaEgress(EgressName);
+
+impl From<UnknownMediaEgress> for PlayError {
+    fn from(e: UnknownMediaEgress) -> Self {
+        Self::Upstream(e.to_string())
+    }
 }
 
 /// The returned span and optional file size of one satisfied upstream byte range.
@@ -249,7 +282,8 @@ fn response_range(
 }
 
 /// What googlevideo answers for a signed URL that no longer works: 403 once it has expired or is
-/// used from another IP, 401 and 410 once the video was processed again and the old file is gone.
+/// used from another IP, 401 and 410 once the old file is gone. A 401 can also be a rate refusal,
+/// which only needs a fresh lookup once its waits run out.
 fn is_refusal(status: StatusCode) -> bool {
     matches!(
         status,
@@ -257,11 +291,15 @@ fn is_refusal(status: StatusCode) -> bool {
     )
 }
 
-impl From<FetchError> for PlayError {
-    fn from(e: FetchError) -> Self {
-        match e {
-            FetchError::Refused(_) => Self::Expired,
-            FetchError::Other(m) => Self::Upstream(m),
+impl FetchError {
+    fn at(self, video_id: &str, stage: StreamStage) -> PlayError {
+        match self {
+            Self::Refused(status) => PlayError::Expired {
+                video_id: video_id.to_owned(),
+                status,
+                stage,
+            },
+            Self::Other(m) => PlayError::Upstream(m),
         }
     }
 }
@@ -366,6 +404,8 @@ pub struct PlayState<C> {
     /// Responses streaming sample data right now.
     streams: Arc<AtomicUsize>,
     fragments: Mutex<FragmentCache>,
+    pacer: Pacer,
+    activity: Option<Arc<ActivityLog>>,
     /// Where sample tables are kept between plays. Without it every build reads the moofs again.
     index_dir: Option<PathBuf>,
     /// One turn per table file, so a play and a background read of the same table read it once.
@@ -404,6 +444,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             builds: Arc::default(),
             builds_waiting: Arc::default(),
             streams: Arc::default(),
+            pacer: Pacer::new(config.stream_reads_per_second),
+            activity: None,
             fragments: Mutex::new(FragmentCache {
                 entries: LruCache::unbounded(),
                 bytes: 0,
@@ -421,6 +463,28 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         self.client = egresses.default_entry().client.clone();
         self.egresses = egresses;
         self
+    }
+
+    /// Records terminal stream refusals for plays.
+    pub fn with_activity(mut self, activity: Arc<ActivityLog>) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    fn record_refusal(&self, error: &PlayError) {
+        if let Some(activity) = &self.activity
+            && let PlayError::Expired {
+                video_id,
+                status,
+                stage,
+            } = error
+        {
+            activity.record(Activity::StreamRefused {
+                video_id: video_id.clone(),
+                status: status.as_u16(),
+                stage: *stage,
+            });
+        }
     }
 
     /// Keeps sample tables in `dir`, created when first needed.
@@ -518,16 +582,14 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         &self.client
     }
 
-    fn client_for(&self, egress: &EgressName) -> Result<&reqwest::Client, FetchError> {
+    fn client_for(&self, egress: &EgressName) -> Result<&reqwest::Client, UnknownMediaEgress> {
         if egress.is_default() {
             return Ok(self.client());
         }
         self.egresses
             .get(egress)
             .map(|entry| &entry.client)
-            .ok_or_else(|| {
-                FetchError::Other(format!("media egress {egress} is no longer configured"))
-            })
+            .ok_or_else(|| UnknownMediaEgress(egress.clone()))
     }
 
     fn lock_files(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Prepared>>> {
@@ -635,9 +697,9 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let mut next = p.clone();
         for (i, part) in p.parts.iter().enumerate() {
             let sizes = match self.probe(part).await {
-                Err(FetchError::Refused(status)) => {
+                Err(PlayError::Expired { status, stage, .. }) => {
                     tracing::info!(video_id = %part.meta.id, %status, "stream URL refused before the header was served, looking the video up again");
-                    let fresh = match self.refreshed(part, &p.lists[i]).await {
+                    let fresh = match self.refreshed(part, &p.lists[i], status, stage).await {
                         Err(PlayError::FormatsChanged) => return Ok(None),
                         other => other?,
                     };
@@ -658,11 +720,12 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     }
 
     /// The sizes of a part's two source files, from a one-byte read of each.
-    async fn probe(&self, part: &Resolved) -> Result<Sizes, FetchError> {
+    async fn probe(&self, part: &Resolved) -> Result<Sizes, PlayError> {
         let (video, audio) = tokio::try_join!(
             self.fetch(&part.meta.id, &part.egress, &part.video, 0, 0),
             self.fetch(&part.meta.id, &part.egress, &part.audio, 0, 0)
-        )?;
+        )
+        .map_err(|e| e.at(&part.meta.id, StreamStage::Header))?;
         Ok(Sizes {
             video: video.1,
             audio: audio.1,
@@ -750,8 +813,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         list: &[EgressName],
     ) -> Result<(Resolved, PartIndex), PlayError> {
         match self.read_part(resolved, Lane::Play).await {
-            Err(PlayError::Expired) => {
-                tracing::info!(video_id = %resolved.meta.id, "stream URL refused while reading its header, looking the video up again");
+            Err(PlayError::Expired { status, stage, .. }) => {
+                tracing::info!(video_id = %resolved.meta.id, %status, %stage, "stream URL refused while building the file, looking the video up again");
                 let fresh = self
                     .resolver
                     .refresh_through(resolved, list, self.config.max_lookup_wait)
@@ -828,12 +891,14 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         METRICS.table_builds.inc();
         let _reading = self.gate.enter(lane);
         let defaults = bmff::trex_defaults(&index.moov)?;
+        let failure = |e: FetchError| e.at(video_id, StreamStage::SampleTable);
         let mut reads = stream::iter(moof_spans(&index.fragments))
             .map(|(span, frags)| async move {
                 self.gate.wait(lane).await;
                 let bytes = self
                     .get_range(video_id, egress, format, span.start, span.end - 1)
-                    .await?;
+                    .await
+                    .map_err(failure)?;
                 Ok::<_, PlayError>((span.start, frags, bytes))
             })
             .buffered(MOOF_READS);
@@ -853,7 +918,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                         let end = f.offset + size as u64 - 1;
                         let moof = self
                             .get_range(video_id, egress, format, f.offset, end)
-                            .await?;
+                            .await
+                            .map_err(failure)?;
                         bmff::parse_moof(&moof, f.offset, defaults)?
                     }
                 };
@@ -899,7 +965,10 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let mut want = self.config.probe_bytes;
         loop {
             self.gate.wait(lane).await;
-            let (head, size) = self.fetch(video_id, egress, format, 0, want - 1).await?;
+            let (head, size) = self
+                .fetch(video_id, egress, format, 0, want - 1)
+                .await
+                .map_err(|e| e.at(video_id, StreamStage::Header))?;
             match TrackIndex::parse(&head)? {
                 Parsed::Index(index) => return Ok((index, size)),
                 Parsed::NeedBytes(n) if n > want && n <= MAX_HEAD_BYTES => want = n,
@@ -965,7 +1034,10 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         start: u64,
         end: u64,
     ) -> Result<(Bytes, Option<u64>), FetchError> {
-        let mut request = self.client_for(egress)?.get(&format.url);
+        let client = self
+            .client_for(egress)
+            .map_err(|e| FetchError::Other(e.to_string()))?;
+        let mut request = client.get(&format.url);
         for (name, value) in &format.http_headers {
             if let (Ok(name), Ok(value)) = (
                 header::HeaderName::from_bytes(name.as_bytes()),
@@ -974,11 +1046,54 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                 request = request.header(name, value);
             }
         }
-        let mut response = match request
+        let request = request
             .header(header::RANGE, format!("bytes={start}-{end}"))
-            .send()
+            .build()
+            .map_err(|e| FetchError::Other(e.without_url().to_string()))?;
+        // A buffered read can go unpolled during a large moof reread or while the player is slow
+        // to take bytes. Drive the send separately so it can release the URL's turn in either
+        // case. Dropping the read aborts its send.
+        let mut sending = JoinSet::new();
+        let pace = self.pacer.entry(&format.url);
+        let media = client.clone();
+        let resolver = self.resolver.clone();
+        let id = video_id.to_owned();
+        let format_id = format.format_id.clone();
+        let wait = self.config.rate_refusal_wait;
+        let max_retries = self.config.rate_refusal_retries;
+        sending.spawn(async move {
+            let mut retries = 0;
+            loop {
+                let request = request
+                    .try_clone()
+                    .expect("a range GET has no request body");
+                pace.wait().await;
+                let response = media.execute(request).await?;
+                let status = response.status();
+                if status == StatusCode::PARTIAL_CONTENT {
+                    pace.succeeded(resolver.now());
+                    return Ok(response);
+                }
+                let retry_wait = (retries < max_retries).then_some(wait);
+                if status != StatusCode::UNAUTHORIZED
+                    || !pace.rate_refused(resolver.now(), retry_wait)
+                {
+                    return Ok(response);
+                }
+                if retries == max_retries {
+                    tracing::info!(video_id = id, format = %format_id, %status, retries, "stream URL still refused, rate refusal waits exhausted");
+                    return Ok(response);
+                }
+                retries += 1;
+                tracing::info!(video_id = id, format = %format_id, %status, attempt = retries, wait_ms = wait.as_millis(), "stream URL rate refused, waiting before reading on");
+            }
+        });
+        let sent: Result<reqwest::Response, reqwest::Error> = sending
+            .join_next()
             .await
-        {
+            .expect("the range request was spawned")
+            .map_err(|e| FetchError::Other(e.to_string()))?;
+        let mut response = match sent {
             Ok(response) => response,
             Err(e) => {
                 if e.is_connect() || e.is_timeout() {
@@ -991,10 +1106,10 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         };
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
-            s if is_refusal(s) => return Err(FetchError::Refused(s)),
-            s => {
+            status if is_refusal(status) => return Err(FetchError::Refused(status)),
+            status => {
                 return Err(FetchError::Other(format!(
-                    "format {} answered {s} for bytes {start}-{end}",
+                    "format {} answered {status} for bytes {start}-{end}",
                     format.format_id
                 )));
             }
@@ -1033,6 +1148,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let f = prepared.file.chunk(index);
         let track = f.track;
         let part = &prepared.parts[f.part];
+        let stage = StreamStage::Chunk;
         let key = (part.meta.id.clone(), track, f.offset);
         if let Some(hit) = self.lock_fragments().get(&key) {
             return Ok(hit);
@@ -1058,10 +1174,13 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         {
             Err(FetchError::Refused(status)) => {
                 tracing::info!(video_id = %key.0, %status, "stream URL refused, looking the video up again");
-                let fresh = self.refreshed(part, &prepared.lists[f.part]).await?;
+                let fresh = self
+                    .refreshed(part, &prepared.lists[f.part], status, stage)
+                    .await?;
                 let (bytes, size) = self
                     .fetch(&key.0, &fresh.egress, &pick(&fresh), f.offset, end)
-                    .await?;
+                    .await
+                    .map_err(|e| e.at(&key.0, stage))?;
                 resized(size)?;
                 self.swap_part(current, f.part, fresh);
                 bytes
@@ -1070,7 +1189,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                 resized(size)?;
                 bytes
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e.at(&key.0, stage)),
         };
         if bytes.len() as u64 != f.size {
             return Err(PlayError::Upstream(format!(
@@ -1089,6 +1208,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         &self,
         stale: &Resolved,
         list: &[EgressName],
+        status: StatusCode,
+        stage: StreamStage,
     ) -> Result<Resolved, PlayError> {
         let fresh = self
             .resolver
@@ -1098,7 +1219,11 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             && fresh.video.url == stale.video.url
             && fresh.audio.url == stale.audio.url
         {
-            return Err(PlayError::Expired);
+            return Err(PlayError::Expired {
+                video_id: stale.meta.id.clone(),
+                status,
+                stage,
+            });
         }
         if !same_formats(stale, &fresh) {
             // The fresh lookup is cached, so the next request builds the new layout.
@@ -1158,6 +1283,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                     }
                     Err(e) => {
                         tracing::warn!(video_id, error = %e, "stream cut");
+                        state.record_refusal(&e);
                         let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
                         return;
                     }
@@ -1393,7 +1519,10 @@ async fn serve<C: ResolveCache + 'static>(
     };
     let prepared = match prepared {
         Ok(p) => p,
-        Err(e) => return error_response(&video_id, &e, &state),
+        Err(e) => {
+            state.record_refusal(&e);
+            return error_response(&video_id, &e, &state);
+        }
     };
     let played = PlayEgresses(
         prepared
@@ -1514,7 +1643,7 @@ fn error_response<C: ResolveCache + 'static>(
         },
         PlayError::Parts(_) => StatusCode::NOT_FOUND,
         PlayError::Incompatible(_) => StatusCode::CONFLICT,
-        PlayError::Expired
+        PlayError::Expired { .. }
         | PlayError::FormatsChanged
         | PlayError::Upstream(_)
         | PlayError::Layout(_) => StatusCode::BAD_GATEWAY,

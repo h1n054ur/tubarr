@@ -1,5 +1,5 @@
-//! The Newznab searches, `/play` starts and releases Tubarr pushed to the arrs, for the Activity
-//! page. They are stored in the database (grabs have their own table) and dropped by housekeeping
+//! Events for the Activity page, including Newznab searches, plays and releases pushed to the
+//! arrs. They are stored in the database (grabs have their own table) and dropped by housekeeping
 //! after `[activity] retention`. Recording never waits on the database: events go through a queue
 //! to one writer task, which stores whatever has piled up in one transaction.
 
@@ -67,6 +67,15 @@ pub enum Activity {
         kind: RefusalKind,
         to: Option<String>,
     },
+    /// YouTube refused a play's stream and the play failed after a fresh lookup or after the
+    /// rate refusal waits ran out.
+    StreamRefused {
+        /// The part whose stream was refused.
+        video_id: String,
+        /// What googlevideo answered, 401, 403 or 410.
+        status: u16,
+        stage: StreamStage,
+    },
 }
 
 impl Activity {
@@ -77,7 +86,26 @@ impl Activity {
             Self::ArrPush { .. } => "arr_push",
             Self::Play { .. } => "play",
             Self::EgressFallback { .. } => "egress_fallback",
+            Self::StreamRefused { .. } => "stream_refused",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamStage {
+    Header,
+    SampleTable,
+    Chunk,
+}
+
+impl std::fmt::Display for StreamStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Header => "header",
+            Self::SampleTable => "sample table",
+            Self::Chunk => "chunk",
+        })
     }
 }
 

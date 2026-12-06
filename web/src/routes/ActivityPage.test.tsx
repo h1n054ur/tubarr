@@ -151,6 +151,61 @@ describe('ActivityPage', () => {
     await waitFor(() => expect(screen.getByLabelText('Kind')).toHaveValue('play'))
   })
 
+  it('shows a stream YouTube refused, with its status and stage, and filters to them', async () => {
+    const refusals: ActivityEvent[] = [
+      { kind: 'stream_refused', at: 1760000200, video_id: 'urgYqxqSUfk', status: 401, stage: 'sample_table' },
+      { kind: 'stream_refused', at: 1760000150, video_id: '8D0ZqJ3c_jc', status: 403, stage: 'chunk' },
+      { kind: 'stream_refused', at: 1760000140, video_id: 'vZ44UoeElUA', status: 401, stage: 'header' },
+    ]
+    const calls = mockApi({
+      'GET /admin/api/activity?limit=25&offset=0': activity,
+      [EVENTS]: page([...refusals, ...allEvents]),
+      'GET /admin/api/activity/events?kind=stream_refused&limit=25&offset=0': page(refusals),
+    })
+    renderRoutedPage(ActivityPage)
+    expect(await findEvent('urgYqxqSUfk')).toBeInTheDocument()
+    expect(event('YouTube refused 401 at the sample table')).toBeInTheDocument()
+    expect(event('YouTube refused 403 at a chunk')).toBeInTheDocument()
+    expect(event('YouTube refused 401 at the header')).toBeInTheDocument()
+    const [, events] = screen.getAllByRole('table')
+    const badge = within(cells(within(events).getAllByRole('row')[1])[0]).getByText('stream_refused')
+    expect(badge).toBeInTheDocument()
+
+    await userEvent.selectOptions(screen.getByLabelText('Kind'), 'stream_refused')
+    await waitFor(() =>
+      expect(calls.at(-1)?.url).toBe('/admin/api/activity/events?kind=stream_refused&limit=25&offset=0'),
+    )
+    await waitFor(() => expect(screen.queryByText('1 results')).not.toBeInTheDocument())
+    expect(screen.getByRole('option', { name: 'Stream refusals' })).toBeInTheDocument()
+  })
+
+  it('shows egress fallbacks and filters to them', async () => {
+    const fallbacks: ActivityEvent[] = [
+      { kind: 'egress_fallback', at: 1760000200, video_id: 'urgYqxqSUfk', from: 'default', to: 'uk', refusal: 'geo' },
+      { kind: 'egress_fallback', at: 1760000150, video_id: '8D0ZqJ3c_jc', from: 'uk', to: null, refusal: 'proxy' },
+    ]
+    const calls = mockApi({
+      'GET /admin/api/activity?limit=25&offset=0': activity,
+      [EVENTS]: page([...fallbacks, ...allEvents]),
+      'GET /admin/api/activity/events?kind=egress_fallback&limit=25&offset=0': page(fallbacks),
+    })
+    const history = renderRoutedPage(ActivityPage)
+    expect(await findEvent('urgYqxqSUfk')).toBeInTheDocument()
+    expect(event('YouTube refused the lookup on default (geo), tried uk')).toBeInTheDocument()
+    expect(event('YouTube refused the lookup on uk (proxy)')).toBeInTheDocument()
+    const [, events] = screen.getAllByRole('table')
+    const badge = within(cells(within(events).getAllByRole('row')[1])[0]).getByText('egress_fallback')
+    expect(badge).toHaveClass('text-yellow-500')
+
+    await userEvent.selectOptions(screen.getByLabelText('Kind'), 'egress_fallback')
+    await waitFor(() => expect(history.location.search).toBe('?kind=egress_fallback'))
+    await waitFor(() =>
+      expect(calls.at(-1)?.url).toBe('/admin/api/activity/events?kind=egress_fallback&limit=25&offset=0'),
+    )
+    await waitFor(() => expect(screen.queryByText('1 results')).not.toBeInTheDocument())
+    expect(screen.getByRole('option', { name: 'Egress fallbacks' })).toBeInTheDocument()
+  })
+
   it('ignores a category or kind it does not know', async () => {
     const calls = mockApi({ 'GET /admin/api/activity?limit=25&offset=0': activity, [EVENTS]: page(allEvents) })
     renderRoutedPage(ActivityPage, '/?category=music&kind=nope')

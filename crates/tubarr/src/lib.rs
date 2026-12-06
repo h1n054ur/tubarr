@@ -157,6 +157,7 @@ impl AppState {
         let play = Arc::new(
             PlayState::new(resolver.clone(), config.play_config(), proxy)?
                 .with_egresses(egresses.clone())
+                .with_activity(activity.clone())
                 .with_index_dir(config.play_index_dir())
                 .with_prebuild_store(db.clone())
                 .with_release_check(db.clone()),

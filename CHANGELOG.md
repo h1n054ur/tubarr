@@ -4,6 +4,13 @@ All notable changes to Tubarr are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-06
+
+### Fixed
+
+- Some videos failed to play because YouTube refused their stream while Tubarr read its index. Tubarr now spaces its reads of each stream and retries a short refusal at the same range. Plays that still fail with a stream refusal show its status and stage on the Activity page.
+- The Activity page showed egress fallback events as "undefined". They now show which egress was refused, why, and where the lookup moved.
+
 ## [0.2.1] - 2026-12-06
 
 ### Fixed

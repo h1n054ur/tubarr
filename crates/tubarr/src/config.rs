@@ -410,6 +410,8 @@ pub struct Play {
     pub max_builds: u32,
     /// Plays streaming at once. One past it answers 503 with a `Retry-After`. 0 sets no cap.
     pub max_streams: u32,
+    /// Requests per second to any one YouTube stream file, from 1 to 100.
+    pub stream_reads_per_second: u32,
 }
 
 /// 2 GiB: a 40 minute 1080p episode's two tables take about 270 KB, so the cap holds some eight
@@ -431,6 +433,7 @@ impl Default for Play {
             index_max_idle: DEFAULT_INDEX_MAX_IDLE,
             max_builds: d.max_builds as u32,
             max_streams: d.max_streams as u32,
+            stream_reads_per_second: d.stream_reads_per_second,
         }
     }
 }
@@ -974,6 +977,7 @@ impl Config {
             prebuild_tables: self.play.prebuild_tables,
             max_builds: self.play.max_builds as usize,
             max_streams: self.play.max_streams as usize,
+            stream_reads_per_second: self.play.stream_reads_per_second,
             ..PlayConfig::default()
         }
     }
@@ -1118,6 +1122,13 @@ impl ConfigFile {
             return Err(invalid(
                 "play.max_builds",
                 &format!("must be between 1 and {MAX_BUILDS}"),
+            ));
+        }
+        // YouTube starts refusing reads around 100 per second.
+        if !(1..=100).contains(&self.play.stream_reads_per_second) {
+            return Err(invalid(
+                "play.stream_reads_per_second",
+                "must be between 1 and 100",
             ));
         }
         if !(MIN_PROBE..=MAX_HEAD_BYTES).contains(&self.play.probe_bytes) {
@@ -1663,6 +1674,7 @@ mod tests {
         assert_eq!(config.rate_limit_config(), RateLimitConfig::default());
         assert_eq!(config.cache_policy(), CachePolicy::default());
         assert_eq!(config.play_config(), PlayConfig::default());
+        assert_eq!(config.play.stream_reads_per_second, 30);
         assert_eq!(
             config.binaries.yt_dlp_path(),
             Path::new("/config/bin/yt-dlp")
@@ -1810,6 +1822,7 @@ mod tests {
             prebuild_tables = false
             max_builds = 3
             max_streams = 0
+            stream_reads_per_second = 12
 
             [subtitles]
             languages = ["ur"]
@@ -1898,6 +1911,7 @@ mod tests {
                 prebuild_tables: false,
                 max_builds: 3,
                 max_streams: 0,
+                stream_reads_per_second: 12,
                 ..PlayConfig::default()
             }
         );
@@ -2059,6 +2073,14 @@ mod tests {
             ("[play]\nprobe_bytes = 100", "play.probe_bytes"),
             ("[play]\nprobe_bytes = 33554432", "play.probe_bytes"),
             ("[play]\nprobe = 1", "probe"),
+            (
+                "[play]\nstream_reads_per_second = 0",
+                "play.stream_reads_per_second",
+            ),
+            (
+                "[play]\nstream_reads_per_second = 101",
+                "play.stream_reads_per_second",
+            ),
             ("[play]\nindex_dir = \"index\"", "play.index_dir"),
             (
                 "[radarr]\nurl = \"radarr:7878\"\napi_key_file = \"/x\"",
