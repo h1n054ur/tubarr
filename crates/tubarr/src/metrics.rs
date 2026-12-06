@@ -20,7 +20,9 @@ use axum::{
     routing::get,
 };
 
-use crate::{AppState, api, auth::PlayAccess, health::HealthReport, store::StoreSizes};
+use crate::{
+    AppState, api, auth::PlayAccess, egress::RefusalKind, health::HealthReport, store::StoreSizes,
+};
 
 /// The counters Tubarr adds to as it works.
 pub static METRICS: Metrics = Metrics::new();
@@ -101,6 +103,7 @@ pub struct Metrics {
     play_requests: [Counter; 4],
     /// Requests that start playback (no `Range`, or one from byte 0).
     pub play_starts: Counter,
+    pub(crate) egress_fallbacks: [Counter; 3],
     pub play_bytes: Counter,
     /// From a start request arriving to its first body bytes leaving.
     pub play_first_byte_seconds: Histogram<9>,
@@ -123,6 +126,7 @@ impl Metrics {
             limiter_wait_micros: Counter::new(),
             play_requests: [const { Counter::new() }; 4],
             play_starts: Counter::new(),
+            egress_fallbacks: [const { Counter::new() }; 3],
             play_bytes: Counter::new(),
             play_first_byte_seconds: Histogram::new([
                 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0,
@@ -269,6 +273,44 @@ pub async fn render(state: &AppState) -> String {
         "/play requests that start playback.",
         &[("", m.play_starts.get())],
     );
+    let egress_fallbacks = "tubarr_egress_fallbacks_total";
+    out.head(
+        egress_fallbacks,
+        "Lookups that moved on to the next egress, by the refusal.",
+        "counter",
+    );
+    for kind in RefusalKind::ALL {
+        out.sample(
+            egress_fallbacks,
+            &format!("kind=\"{kind}\""),
+            m.egress_fallbacks[kind as usize].get(),
+        );
+    }
+    let names = state.egresses.names();
+    for (metric, help, select) in [
+        (
+            "tubarr_egress_plays_total",
+            "Play starts by the egress their lookup ran through.",
+            (|entry: &crate::egress::EgressEntry| &entry.plays)
+                as fn(&crate::egress::EgressEntry) -> &AtomicU64,
+        ),
+        (
+            "tubarr_egress_resolve_failures_total",
+            "Lookups that failed through an egress.",
+            |entry| &entry.resolve_failures,
+        ),
+    ] {
+        out.head(metric, help, "counter");
+        for name in &names {
+            if let Some(entry) = state.egresses.get(name) {
+                out.sample(
+                    metric,
+                    &format!("egress=\"{name}\""),
+                    select(entry).load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
     out.histogram(
         "tubarr_play_first_byte_seconds",
         "From a playback start request to its first body bytes.",

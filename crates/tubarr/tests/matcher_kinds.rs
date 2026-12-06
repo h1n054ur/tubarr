@@ -518,6 +518,7 @@ async fn a_lookups_exact_time_dates_a_guessed_daily_upload() {
         audio: stream("140"),
         subtitles: vec![],
         expires_at: None,
+        egress: Default::default(),
     };
     f.db.store_video(&lookup, 0).await.unwrap();
     run().await.unwrap();

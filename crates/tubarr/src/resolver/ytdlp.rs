@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ResolveError;
 use crate::{
+    egress::EgressName,
     network::OutboundProxy,
     newznab::title::quality_height,
     ratelimit::{Lane, ProcessSlots},
@@ -202,6 +203,8 @@ pub fn classify(stderr: &str, exit_code: Option<i32>) -> ResolveError {
 
     if has(&["confirm you're not a bot", "confirm that you're not a bot"]) {
         ResolveError::BotCheck(message)
+    } else if has(&["vpn or proxy"]) {
+        ResolveError::ProxyRefused(message)
     } else if has(&[
         "http error 429",
         "too many requests",
@@ -273,6 +276,9 @@ pub struct Resolved {
     pub subtitles: Vec<Subtitle>,
     /// The earliest `expire=` found in the two stream URLs, after which YouTube refuses them.
     pub expires_at: Option<SystemTime>,
+    /// The egress the lookup ran through. googlevideo binds the stream URLs to that exit's IP, so
+    /// the relay must fetch them through the same egress.
+    pub egress: EgressName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +423,7 @@ pub fn parse(json: &[u8]) -> Result<Resolved, ResolveError> {
         audio,
         subtitles,
         expires_at,
+        egress: EgressName::default(),
     })
 }
 

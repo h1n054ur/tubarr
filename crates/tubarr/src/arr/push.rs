@@ -552,7 +552,7 @@ impl AutoPush {
 }
 
 /// ISO 8601 in UTC, what the arrs read `publishDate` as. Out-of-range times give the epoch.
-fn rfc3339(unix: i64) -> String {
+pub(crate) fn rfc3339(unix: i64) -> String {
     OffsetDateTime::from_unix_timestamp(unix)
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
         .format(&Rfc3339)

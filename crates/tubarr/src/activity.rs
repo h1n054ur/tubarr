@@ -3,7 +3,7 @@
 //! after `[activity] retention`. Recording never waits on the database: events go through a queue
 //! to one writer task, which stores whatever has piled up in one transaction.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
     body::Body,
@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use crate::{
+    egress::{EgressName, Egresses, RefusalKind},
     metrics::METRICS,
     store::{Db, StoreError, StoredEvent, unix_now},
 };
@@ -58,6 +59,14 @@ pub enum Activity {
         client: Option<String>,
         status: u16,
     },
+    /// A lookup moved to the next egress after YouTube refused it.
+    EgressFallback {
+        video_id: String,
+        from: String,
+        #[serde(rename = "refusal")]
+        kind: RefusalKind,
+        to: Option<String>,
+    },
 }
 
 impl Activity {
@@ -67,6 +76,7 @@ impl Activity {
             Self::Search { .. } => "search",
             Self::ArrPush { .. } => "arr_push",
             Self::Play { .. } => "play",
+            Self::EgressFallback { .. } => "egress_fallback",
         }
     }
 }
@@ -201,9 +211,18 @@ fn is_start(method: &Method, headers: &HeaderMap) -> bool {
     }
 }
 
+/// The egress of each prepared part, carried from the play handler to the counters.
+#[derive(Clone)]
+pub(crate) struct PlayEgresses(pub Vec<EgressName>);
+
 /// Middleware for the play router: notes each start with its answer, and counts every answer, the
 /// media bytes it sends and the time to its first bytes for the metrics.
-pub async fn record_play(log: Arc<ActivityLog>, request: Request, next: Next) -> Response {
+pub async fn record_play(
+    log: Arc<ActivityLog>,
+    egresses: Arc<Egresses>,
+    request: Request,
+    next: Next,
+) -> Response {
     let asked = Instant::now();
     let start = is_start(request.method(), request.headers());
     let video_ids = request
@@ -222,6 +241,13 @@ pub async fn record_play(log: Arc<ActivityLog>, request: Request, next: Next) ->
     METRICS.play_request(status);
     if start {
         METRICS.play_starts.inc();
+        if let Some(played) = response.extensions().get::<PlayEgresses>() {
+            for name in &played.0 {
+                if let Some(entry) = egresses.get(name) {
+                    entry.plays.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
     if start && !video_ids.is_empty() {
         log.record(Activity::Play {

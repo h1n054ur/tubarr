@@ -8,19 +8,23 @@
 //! A table's modified time is when it was last used: a play that finds it sets it to now.
 //! [`sweep`] removes the tables used longest ago once the folder is over its cap or they sit unused
 //! too long. A play that loses its table that way reads the moofs again, as after a delete by
-//! hand, and a play already reading a file keeps its open handle. The tables only speed plays up:
-//! nothing decides from them which videos may play.
+//! hand, and a play already reading a file keeps its open handle. Tables made before Tubarr kept
+//! its release history can also help recover the video ids of old releases on startup.
 
 use std::{
+    collections::HashSet,
+    ffi::OsStr,
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 
 use super::bmff::SampleRun;
+use crate::{resolver::is_video_id, store::Db};
 
 /// First bytes of a cache file. A new layout gets a new magic and the old files are read as misses.
 const MAGIC: &[u8; 4] = b"TBT2";
@@ -244,6 +248,38 @@ pub fn cache_path(dir: &Path, video_id: &str, format_id: &str, size: u64) -> Pat
     dir.join(format!("{video_id}.{format}.{size}.tbt"))
 }
 
+/// Reads a table name the same way for startup recovery and registration cleanup.
+pub(super) fn video_id(file_name: &OsStr) -> Option<&str> {
+    let name = file_name.to_str()?;
+    let (id, _) = name.split_once('.')?;
+    (name.ends_with(".tbt") && is_video_id(id)).then_some(id)
+}
+
+pub(crate) async fn remove_videos(dir: &Path, ids: Vec<String>) {
+    if !ids.is_empty()
+        && let Err(error) = remove_matching_tables(dir, &ids).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(video_ids = ?ids, %error, "cannot scan for sample tables to remove");
+    }
+}
+
+async fn remove_matching_tables(dir: &Path, ids: &[String]) -> io::Result<()> {
+    let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        if let Some(id) = video_id(&name)
+            && targets.contains(id)
+            && let Err(error) = tokio::fs::remove_file(entry.path()).await
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(video_id = id, %error, "cannot remove sample table");
+        }
+    }
+    Ok(())
+}
+
 /// The cached table at `path` and the fingerprint it was stored under, if there is a readable one.
 /// A table that was found has its modified time set to now, so [`sweep`] keeps it.
 pub async fn load(path: &Path) -> Option<(Fingerprint, TrackTable)> {
@@ -352,12 +388,40 @@ pub async fn store(
     fingerprint: &Fingerprint,
     table: &TrackTable,
 ) -> std::io::Result<()> {
+    store_checked(path, fingerprint, table, None).await
+}
+
+pub(super) async fn store_checked(
+    path: &Path,
+    fingerprint: &Fingerprint,
+    table: &TrackTable,
+    gate: Option<(&Db, &str)>,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    let tmp = path.with_extension(format!("tbt.{}.tmp", std::process::id()));
+    // A cancelled reader can release its table turn before the filesystem job finishes.
+    static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+    let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tbt.{}.{write}.tmp", std::process::id()));
     tokio::fs::write(&tmp, table.encode(fingerprint)).await?;
-    tokio::fs::rename(&tmp, path).await
+    let Some((db, video_id)) = gate else {
+        return tokio::fs::rename(&tmp, path).await;
+    };
+
+    let permission = db.sample_table_write(video_id).await;
+    let path = path.to_owned();
+    // Keep the transaction in the filesystem job through the rename, even if the play ends.
+    tokio::task::spawn_blocking(move || match permission {
+        Ok(Some(_write_lock)) => std::fs::rename(tmp, path),
+        Ok(None) => std::fs::remove_file(tmp),
+        Err(error) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(io::Error::other(error))
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// (count, value) runs of equal neighbours.

@@ -1,8 +1,7 @@
 //! Turning a YouTube video id into stream addresses and metadata.
 //!
-//! Every lookup goes through the shared [`RateLimiter`] and lands in a [`ResolveCache`]. Jellyfin
-//! probes a stream and then plays it seconds later, so concurrent requests for one id share a
-//! single yt-dlp run.
+//! Every lookup uses an egress's limiter and can land in the resolve cache. Jellyfin often probes
+//! a stream before playing it, so concurrent requests for the same id and egress list share a run.
 
 mod cache;
 mod fallback;
@@ -29,9 +28,12 @@ pub use ytdlp::{
 };
 
 use crate::{
+    activity::{Activity, ActivityLog},
+    egress::{EgressEntry, EgressName, Egresses, refusal_kind},
     health::Events,
     metrics::METRICS,
     ratelimit::{Lane, RateLimiter},
+    store::unix_now,
 };
 
 /// How the reason of an unplayable mark for a members-only or Premium-only video starts, so a
@@ -47,6 +49,8 @@ pub enum ResolveError {
     Unavailable(String),
     #[error("video blocked in this country: {0}")]
     GeoBlocked(String),
+    #[error("video refused through a VPN or proxy: {0}")]
+    ProxyRefused(String),
     #[error("rate limited by YouTube: {0}")]
     RateLimited(String),
     #[error("YouTube asked for a bot check: {0}")]
@@ -89,6 +93,7 @@ pub enum ErrorKind {
     InvalidId,
     Unavailable,
     GeoBlocked,
+    ProxyRefused,
     RateLimited,
     BotCheck,
     AgeRestricted,
@@ -108,6 +113,7 @@ impl ResolveError {
             Self::InvalidId(_) => ErrorKind::InvalidId,
             Self::Unavailable(_) => ErrorKind::Unavailable,
             Self::GeoBlocked(_) => ErrorKind::GeoBlocked,
+            Self::ProxyRefused(_) => ErrorKind::ProxyRefused,
             Self::RateLimited(_) => ErrorKind::RateLimited,
             Self::BotCheck(_) => ErrorKind::BotCheck,
             Self::AgeRestricted(_) => ErrorKind::AgeRestricted,
@@ -182,7 +188,9 @@ pub fn is_video_id(id: &str) -> bool {
 
 /// Whether `hit` has other stream URLs than `stale`, so it can stand in for a fresh lookup.
 fn replaces(stale: &Resolved, hit: &Resolved) -> bool {
-    stale.video.url != hit.video.url || stale.audio.url != hit.audio.url
+    stale.egress != hit.egress
+        || stale.video.url != hit.video.url
+        || stale.audio.url != hit.audio.url
 }
 
 /// Wall clock used for cache validity, replaceable in tests.
@@ -190,10 +198,41 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 type Flight = Arc<OnceCell<Result<Resolved, ResolveError>>>;
 
+const MAX_LAST_WORKED: usize = 10_000;
+
+fn flight_key(video_id: &str, egress: &[EgressName]) -> String {
+    let names: Vec<_> = egress.iter().map(EgressName::as_str).collect();
+    format!("{video_id}@{}", names.join(","))
+}
+
+fn next_egress<'a>(
+    entries: &mut impl Iterator<Item = &'a EgressEntry>,
+    max_wait: Option<Duration>,
+) -> Result<&'a EgressEntry, ResolveError> {
+    let mut retry_after: Option<Duration> = None;
+    for entry in entries {
+        if let Some(max_wait) = max_wait {
+            let wait = entry.limiter.play_next_in();
+            if wait > max_wait {
+                retry_after = Some(retry_after.map_or(wait, |shortest| shortest.min(wait)));
+                continue;
+            }
+        }
+        return Ok(entry);
+    }
+    match retry_after {
+        Some(wait) => Err(ResolveError::Busy(wait)),
+        None => Err(ResolveError::Failed {
+            exit_code: None,
+            message: "no configured egress is allowed".into(),
+        }),
+    }
+}
+
 /// Resolves video ids through the cache, the rate limiter and yt-dlp.
 pub struct Resolver<C> {
-    ytdlp: YtDlp,
-    limiter: Arc<RateLimiter>,
+    egresses: Arc<Egresses>,
+    last_worked: Mutex<HashMap<String, EgressName>>,
     cache: C,
     policy: CachePolicy,
     /// How long every lookup is held after YouTube answers with a 429 or a bot check.
@@ -207,6 +246,7 @@ pub struct Resolver<C> {
     fallback_stats: FallbackStats,
     sticky: Sticky,
     events: Events,
+    activity: Option<Arc<ActivityLog>>,
     cache_hits: AtomicU64,
     lookups: AtomicU64,
     failures: AtomicU64,
@@ -217,7 +257,7 @@ pub struct Resolver<C> {
 pub struct ResolverStats {
     /// Requests answered from the cache without running yt-dlp.
     pub cache_hits: u64,
-    /// Fresh lookups, each one limiter token however many fallback steps it took.
+    /// Fresh lookups, counted once across all egresses and fallback steps.
     pub lookups: u64,
     /// Fresh lookups that failed on every step they tried.
     pub failures: u64,
@@ -226,7 +266,7 @@ pub struct ResolverStats {
 impl<C> std::fmt::Debug for Resolver<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Resolver")
-            .field("ytdlp", &self.ytdlp)
+            .field("ytdlp", &self.egresses.default_entry().ytdlp)
             .field("policy", &self.policy)
             .field("throttle_pause", &self.throttle_pause)
             .field("fallback", &self.fallback)
@@ -237,8 +277,8 @@ impl<C> std::fmt::Debug for Resolver<C> {
 impl<C: ResolveCache> Resolver<C> {
     pub fn new(ytdlp: YtDlp, limiter: Arc<RateLimiter>, cache: C) -> Self {
         Self {
-            ytdlp,
-            limiter,
+            egresses: Arc::new(Egresses::default_only(&ytdlp, limiter)),
+            last_worked: Mutex::new(HashMap::new()),
             cache,
             policy: CachePolicy::default(),
             throttle_pause: Duration::from_secs(15 * 60),
@@ -250,10 +290,25 @@ impl<C: ResolveCache> Resolver<C> {
             fallback_stats: FallbackStats::default(),
             sticky: Sticky::default(),
             events: Events::new(),
+            activity: None,
             cache_hits: AtomicU64::new(0),
             lookups: AtomicU64::new(0),
             failures: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_egresses(mut self, egresses: Arc<Egresses>) -> Self {
+        self.egresses = egresses;
+        self
+    }
+
+    pub(crate) fn egresses(&self) -> &Arc<Egresses> {
+        &self.egresses
+    }
+
+    pub(crate) fn with_activity(mut self, activity: Arc<ActivityLog>) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     pub fn with_fallback(mut self, fallback: Fallback) -> Self {
@@ -277,7 +332,7 @@ impl<C: ResolveCache> Resolver<C> {
 
     /// yt-dlp processes running now, lookups and the watcher's listings together.
     pub fn processes_running(&self) -> usize {
-        self.ytdlp.processes.running()
+        self.egresses.default_entry().ytdlp.processes.running()
     }
 
     /// The fallback step lookups start at for now, if any.
@@ -320,43 +375,59 @@ impl<C: ResolveCache> Resolver<C> {
     }
 
     pub fn limiter(&self) -> &Arc<RateLimiter> {
-        &self.limiter
+        &self.egresses.default_entry().limiter
     }
 
-    /// The cached lookup for `video_id`, or a fresh one. Concurrent calls for the same id wait on
-    /// one yt-dlp run. If the caller that started it goes away, the next waiter takes over.
+    /// The cached lookup for `video_id`, or a fresh one through the default egress.
     pub async fn resolve(&self, video_id: &str) -> Result<Resolved, ResolveError> {
-        self.resolve_in(video_id, Lane::Background).await
+        self.resolve_through(video_id, &[EgressName::default()], Lane::Background)
+            .await
     }
 
-    /// [`Self::resolve`] for a viewer pressing play: a fresh lookup takes the limiter's play lane,
-    /// ahead of queued background lookups. Answers [`ResolveError::Busy`] at once when it would
-    /// still first wait longer than `max_wait`, which happens during a pause after a throttle or
-    /// with several plays queued. A player gives up on a silent request after about 30 s, so a
-    /// quick 503 with Retry-After serves it better than a hang.
+    /// Resolve through the given egresses. Concurrent calls for the same id and list share one
+    /// yt-dlp lookup. If the caller that started it goes away, the next waiter takes over.
+    pub async fn resolve_through(
+        &self,
+        video_id: &str,
+        egress: &[EgressName],
+        lane: Lane,
+    ) -> Result<Resolved, ResolveError> {
+        self.resolve_in(video_id, egress, lane, None).await
+    }
+
+    /// Resolve in the play lane through the default egress.
     pub async fn resolve_for_play(
         &self,
         video_id: &str,
         max_wait: Duration,
     ) -> Result<Resolved, ResolveError> {
-        if is_video_id(video_id)
-            && self.cache.get(video_id, (self.clock)()).await.is_none()
-            && self.settled_failure(video_id).is_none()
-            && !self.lock_flights().contains_key(video_id)
-        {
-            let wait = self.limiter.play_next_in();
-            if wait > max_wait {
-                return Err(ResolveError::Busy(wait));
-            }
-        }
-        self.resolve_in(video_id, Lane::Play).await
+        self.resolve_for_play_through(video_id, &[EgressName::default()], max_wait)
+            .await
     }
 
-    async fn resolve_in(&self, video_id: &str, lane: Lane) -> Result<Resolved, ResolveError> {
+    /// Ahead of queued background lookups. Returns Busy when every allowed egress would wait
+    /// longer than `max_wait` and no lookup is already running for this id and list.
+    pub async fn resolve_for_play_through(
+        &self,
+        video_id: &str,
+        egress: &[EgressName],
+        max_wait: Duration,
+    ) -> Result<Resolved, ResolveError> {
+        self.resolve_in(video_id, egress, Lane::Play, Some(max_wait))
+            .await
+    }
+
+    async fn resolve_in(
+        &self,
+        video_id: &str,
+        egress: &[EgressName],
+        lane: Lane,
+        max_wait: Option<Duration>,
+    ) -> Result<Resolved, ResolveError> {
         if !is_video_id(video_id) {
             return Err(ResolveError::InvalidId(video_id.chars().take(64).collect()));
         }
-        if let Some(hit) = self.cache.get(video_id, (self.clock)()).await {
+        if let Some(hit) = self.cached_in(video_id, egress).await {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
@@ -364,17 +435,52 @@ impl<C: ResolveCache> Resolver<C> {
             return Err(e);
         }
 
-        let flight = self
-            .lock_flights()
-            .entry(video_id.to_owned())
-            .or_default()
-            .clone();
+        let entries = self.ordered_egresses(video_id, egress);
+        let key = flight_key(video_id, egress);
+        let flight = self.flight(&key, &entries, max_wait)?;
         let result = flight
-            .get_or_init(|| self.lookup(video_id, None, lane))
+            .get_or_init(|| self.lookup(video_id, egress, &entries, None, lane, max_wait))
             .await
             .clone();
-        self.land(video_id, &flight);
+        self.land(&key, &flight);
         result
+    }
+
+    async fn cached_in(&self, video_id: &str, egress: &[EgressName]) -> Option<Resolved> {
+        self.cache
+            .get(video_id, self.now())
+            .await
+            .filter(|hit| egress.contains(&hit.egress) && self.egresses.get(&hit.egress).is_some())
+    }
+
+    fn ordered_egresses(&self, video_id: &str, egress: &[EgressName]) -> Vec<&EgressEntry> {
+        let mut entries: Vec<_> = egress
+            .iter()
+            .filter_map(|name| self.egresses.get(name))
+            .collect();
+        let last_worked = self.last_worked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = last_worked.get(video_id)
+            && let Some(index) = entries.iter().position(|entry| &entry.name == last)
+        {
+            entries[..=index].rotate_right(1);
+        }
+        entries
+    }
+
+    fn flight(
+        &self,
+        key: &str,
+        entries: &[&EgressEntry],
+        max_wait: Option<Duration>,
+    ) -> Result<Flight, ResolveError> {
+        let mut flights = self.lock_flights();
+        if let Some(flight) = flights.get(key) {
+            return Ok(flight.clone());
+        }
+        if max_wait.is_some() {
+            next_egress(&mut entries.iter().copied(), max_wait)?;
+        }
+        Ok(flights.entry(key.to_owned()).or_default().clone())
     }
 
     /// The remembered settled failure for `video_id`, if it has not run out.
@@ -395,93 +501,165 @@ impl<C: ResolveCache> Resolver<C> {
         stale: &Resolved,
         max_wait: Duration,
     ) -> Result<Resolved, ResolveError> {
-        let video_id = stale.meta.id.as_str();
-        let cached = self
-            .cache
-            .get(video_id, (self.clock)())
+        self.refresh_through(stale, &[EgressName::default()], max_wait)
             .await
-            .is_some_and(|hit| replaces(stale, &hit));
-        let flight = {
-            let mut flights = self.lock_flights();
-            if !cached && !flights.contains_key(video_id) {
-                let wait = self.limiter.play_next_in();
-                if wait > max_wait {
-                    return Err(ResolveError::Busy(wait));
-                }
-            }
-            flights.entry(video_id.to_owned()).or_default().clone()
-        };
+    }
+
+    /// Refresh a refused stream through the same allowed egresses as its original play.
+    pub async fn refresh_through(
+        &self,
+        stale: &Resolved,
+        egress: &[EgressName],
+        max_wait: Duration,
+    ) -> Result<Resolved, ResolveError> {
+        let video_id = stale.meta.id.as_str();
+        if let Some(hit) = self.cached_in(video_id, egress).await
+            && replaces(stale, &hit)
+        {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
+        let entries = self.ordered_egresses(video_id, egress);
+        let key = flight_key(video_id, egress);
+        let flight = self.flight(&key, &entries, Some(max_wait))?;
         let result = flight
-            .get_or_init(|| self.lookup(video_id, Some(stale), Lane::Play))
+            .get_or_init(|| {
+                self.lookup(
+                    video_id,
+                    egress,
+                    &entries,
+                    Some(stale),
+                    Lane::Play,
+                    Some(max_wait),
+                )
+            })
             .await
             .clone();
-        self.land(video_id, &flight);
+        self.land(&key, &flight);
         result
     }
 
     /// Removes a finished flight unless a newer one has taken its place.
-    fn land(&self, video_id: &str, flight: &Flight) {
+    fn land(&self, key: &str, flight: &Flight) {
         let mut flights = self.lock_flights();
-        if flights
-            .get(video_id)
-            .is_some_and(|f| Arc::ptr_eq(f, flight))
-        {
-            flights.remove(video_id);
+        if flights.get(key).is_some_and(|f| Arc::ptr_eq(f, flight)) {
+            flights.remove(key);
         }
     }
 
     async fn lookup(
         &self,
         video_id: &str,
+        egress: &[EgressName],
+        entries: &[&EgressEntry],
         stale: Option<&Resolved>,
         lane: Lane,
+        max_wait: Option<Duration>,
     ) -> Result<Resolved, ResolveError> {
         // A flight that finished between our cache miss and joining the map has filled the cache.
-        if let Some(hit) = self.cache.get(video_id, (self.clock)()).await
+        if let Some(hit) = self.cached_in(video_id, egress).await
             && stale.is_none_or(|s| replaces(s, &hit))
         {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        self.fresh(video_id, lane)
+        self.fresh(video_id, entries, lane, max_wait)
             .await
             .map(|(resolved, _)| resolved)
             .map_err(|f| f.error)
     }
 
-    /// A fresh lookup of `video_id` that skips the cache, for the canary. Returns the step that
-    /// worked. The answer still lands in the cache.
+    /// A fresh default lookup that skips the cache, for the canary. Returns the step that worked.
     pub async fn probe(&self, video_id: &str) -> Result<Step, ProbeFailure> {
         if !is_video_id(video_id) {
             return Err(ResolveError::InvalidId(video_id.chars().take(64).collect()).into());
         }
-        self.fresh(video_id, Lane::Background)
-            .await
-            .map(|(_, step)| step)
+        self.fresh(
+            video_id,
+            &[self.egresses.default_entry()],
+            Lane::Background,
+            None,
+        )
+        .await
+        .map(|(_, step)| step)
     }
 
-    /// One limiter token in `lane`, then the fallback ladder. Caches a success and pauses the limiter when
-    /// every step was throttled.
-    async fn fresh(&self, video_id: &str, lane: Lane) -> Result<(Resolved, Step), ProbeFailure> {
-        self.limiter.acquire_in(lane).await;
+    /// Take one token per egress and run the existing fallback ladder through that egress.
+    async fn fresh(
+        &self,
+        video_id: &str,
+        entries: &[&EgressEntry],
+        lane: Lane,
+        max_wait: Option<Duration>,
+    ) -> Result<(Resolved, Step), ProbeFailure> {
+        let multiple_egresses = entries.len() > 1;
+        let mut entries = entries.iter().copied();
+        let mut entry = next_egress(&mut entries, max_wait)?;
+        entry.limiter.acquire_in(lane).await;
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(video_id, "running yt-dlp");
         let started = std::time::Instant::now();
-        let result = self
-            .fallback
-            .run(
-                &self.ytdlp,
-                video_id,
-                &self.fallback_stats,
-                &self.sticky,
-                &self.events,
-                lane,
-            )
-            .await;
+        let result = loop {
+            tracing::debug!(video_id, egress = %entry.name, "running yt-dlp");
+            let result = self
+                .fallback
+                .run(
+                    &entry.ytdlp,
+                    video_id,
+                    &self.fallback_stats,
+                    &self.sticky,
+                    &self.events,
+                    lane,
+                )
+                .await;
+            let Err(failure) = &result else {
+                break result;
+            };
+            entry.resolve_failures.fetch_add(1, Ordering::Relaxed);
+            let e = &failure.error;
+            if e.is_throttle() {
+                tracing::warn!(video_id, egress = %entry.name, error = %e, pause = ?self.throttle_pause, "YouTube is throttling, pausing lookups");
+                entry.limiter.penalize(self.throttle_pause);
+            } else {
+                tracing::info!(video_id, egress = %entry.name, error = %e, "lookup failed");
+            }
+            let Some(kind) = refusal_kind(e) else {
+                break result;
+            };
+            let Ok(next) = next_egress(&mut entries, max_wait) else {
+                break result;
+            };
+            self.egresses.record_refusal(&entry.name, kind, unix_now());
+            METRICS.egress_fallbacks[kind as usize].inc();
+            if let Some(activity) = &self.activity {
+                activity.record(Activity::EgressFallback {
+                    video_id: video_id.to_owned(),
+                    from: entry.name.to_string(),
+                    kind,
+                    to: Some(next.name.to_string()),
+                });
+            }
+            tracing::info!(video_id, from = %entry.name, to = %next.name, %kind, "trying the next egress");
+            entry = next;
+            entry.limiter.acquire_in(lane).await;
+        };
         METRICS.lookup_seconds.observe(started.elapsed());
         match result {
-            Ok((resolved, step)) => {
-                let now = (self.clock)();
+            Ok((mut resolved, step)) => {
+                resolved.egress = entry.name.clone();
+                self.egresses.record_success(&entry.name, unix_now());
+                if multiple_egresses {
+                    let mut last_worked =
+                        self.last_worked.lock().unwrap_or_else(|e| e.into_inner());
+                    if last_worked.len() >= MAX_LAST_WORKED
+                        && !last_worked.contains_key(video_id)
+                        && let Some(old) = last_worked.keys().next().cloned()
+                    {
+                        last_worked.remove(&old);
+                    }
+                    last_worked.insert(video_id.to_owned(), entry.name.clone());
+                }
+
+                let now = self.now();
                 match self.policy.valid_until(&resolved, now) {
                     Some(until) => self.cache.put(resolved.clone(), now, until).await,
                     None => tracing::warn!(video_id, "stream URLs expire too soon to cache"),
@@ -495,14 +673,8 @@ impl<C: ResolveCache> Resolver<C> {
             Err(failure) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 let e = &failure.error;
-                if e.is_throttle() {
-                    tracing::warn!(video_id, error = %e, pause = ?self.throttle_pause, "YouTube is throttling, pausing lookups");
-                    self.limiter.penalize(self.throttle_pause);
-                } else {
-                    tracing::info!(video_id, error = %e, "lookup failed");
-                }
                 if e.is_settled() {
-                    let until = (self.clock)() + self.settled_for;
+                    let until = self.now() + self.settled_for;
                     self.settled
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -521,6 +693,36 @@ impl<C: ResolveCache> Resolver<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_default_lookup_does_not_record_a_preferred_egress() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("yt-dlp");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat <<'JSON'
+{"id":"0eD-GQCutAU","title":"Test video","formats":[
+    {"format_id":"137","url":"https://media.test/video","vcodec":"avc1"},
+    {"format_id":"140","url":"https://media.test/audio","acodec":"mp4a"}
+]}
+JSON
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolver = Resolver::new(
+            YtDlp::new(script),
+            Arc::new(RateLimiter::new(Default::default())),
+            MemoryCache::new(),
+        );
+
+        resolver.resolve("0eD-GQCutAU").await.unwrap();
+
+        assert!(resolver.last_worked.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn video_ids_are_checked() {

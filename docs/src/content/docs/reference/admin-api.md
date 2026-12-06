@@ -36,7 +36,7 @@ Bodies are JSON. Errors are JSON too, as `{"error": "<message>"}`, with these st
 
 ### Paging
 
-The lists that can grow long page on the server: the unmatched notes, the grabs, the activity events and the drafts. They take `limit` (1 to 100, default 25) and `offset` (default 0), and answer with the page and a `total`, the number of rows the whole filter matches. A `limit` out of range answers 422. The other lists answer in full, as a JSON array.
+The lists that can grow long page on the server: the unmatched notes, the grabs, the activity events, the drafts and the registered videos. They take `limit` (1 to 100, default 25) and `offset` (default 0), and answer with the page and a `total`, the number of rows the whole filter matches. A `limit` out of range answers 422. The other lists answer in full, as a JSON array.
 
 ## Mappings
 
@@ -116,12 +116,41 @@ A new pin for the same episode replaces the old one. A pin or an unpin wakes the
 | `DELETE /admin/api/unplayable/{video_id}` | let the matcher try a video again. Answers 204 |
 | `GET /admin/api/releases/check` | releases, imported ones included, whose video is unplayable or was never looked up, to find dead `.strm` files. `status` is `unplayable` or `unresolved` |
 
+## Registered videos and egresses
+
+Register a YouTube video to allow `/play/{video_id}` even if Tubarr has never released it. An active registration also sets the egress list for a video that Tubarr released, pinned or grabbed.
+
+| Call | Body and answer |
+|---|---|
+| `GET /admin/api/registered?limit&offset` | 200 with `{items, total}`, ordered by video ID. `limit` is 1 to 100 (default 25) and `offset` is 0 or more (default 0) |
+| `PUT /admin/api/registered/{video_id}` | `{egress, label, expires_at}`. Creates or replaces the registration and returns it with status 200 |
+| `DELETE /admin/api/registered/{video_id}` | 204 when a registration was removed, or 404 if there was none |
+| `POST /admin/api/registered/bulk` | `{put, delete}`. Each `put` entry has the PUT fields plus `video_id`. Each `delete` entry is a video ID. Both arrays default to empty. Tubarr applies all puts, then all deletes, in one transaction. 200 with `{put, deleted}`, where `deleted` counts rows removed |
+| `GET /admin/api/egress` | 200 with an array ordered by config, `default` first. Each item has `name`, `proxy` (scheme, host and port, or null), `last_success` (Unix seconds or null), `last_refusal` (`{at, kind}` or null, with `at` in Unix seconds), and `paused_for_secs` (seconds remaining or null) |
+
+A registration in a response has `video_id`, `egress`, `label`, `expires_at`, `created_at` and `updated_at`. The date fields use RFC3339. `egress` is an ordered array of configured names and may include `default`. Omit `label` or use null for no label. Omit `expires_at` or use null for no expiry.
+
+Housekeeping clears expired registrations. When housekeeping or either delete route removes a registration, Tubarr also clears the sample tables for videos served only by that registration. A released, pinned or grabbed video keeps its sample tables.
+
+Invalid input returns 422 with `{"error": "<message>"}`. A bulk validation error for an item starts with its video ID and leaves all registrations as they were.
+
+| Input | Message |
+|---|---|
+| Invalid video ID | `not a YouTube video id` |
+| Empty egress list | `egress must name at least one egress` |
+| Repeated egress name | `egress names {name} more than once` |
+| Unconfigured egress name | `unknown egress {name}` |
+| Label over 200 characters | `label is longer than 200 characters` |
+| Invalid expiry | `expires_at is not an RFC3339 time` |
+| Expiry at or before now | `expires_at is in the past` |
+| More than 1000 bulk entries across both arrays | `a bulk call holds at most 1000 items` |
+
 ## Activity, settings and tools
 
 | Call | What it does |
 |---|---|
 | `GET /admin/api/activity` | the grabs, newest first, paged: `{grabs, total}`. Filter: `category` (`tv` or `movies`). Each grab is `{nzo_id, release_name, video_id, category, status, storage_path, created_at}`, with `status` `completed` or `failed` |
-| `GET /admin/api/activity/events` | the searches, arr pushes and play starts, newest first, paged: `{items, total, retention_secs}`. Filter: `kind` (`search`, `arr_push` or `play`). Each item has `at` (Unix seconds) and `kind`, plus `function`, `query` and `results` for a search, `app`, `release`, `outcome` and `reasons` for a push, and `video_ids`, `client` (the User-Agent) and `status` for a play. `retention_secs` is `[activity] retention`, 0 when events are kept for good |
+| `GET /admin/api/activity/events` | searches, arr pushes, play starts and egress fallbacks, newest first, paged: `{items, total, retention_secs}`. Filter: `kind` (`search`, `arr_push`, `play` or `egress_fallback`). Each item has `at` (Unix seconds) and `kind`, plus `function`, `query` and `results` for a search, `app`, `release`, `outcome` and `reasons` for a push, and `video_ids`, `client` (the User-Agent) and `status` for a play, or `video_id`, `from`, `refusal` and `to` for an egress fallback. `to` names the next egress Tubarr tried. `retention_secs` is `[activity] retention`, 0 when events are kept for good |
 | `GET /admin/api/settings` | the effective config and the Sonarr and Radarr connections in use, without secret values: each secret says only `set` or `not set` |
 | `GET /admin/api/arr/connections` | `{sonarr, radarr}`, each `{source, url, api_key}`. `source` is `config`, `saved` or null, and `api_key` only says `set` or `not set` |
 | `PUT /admin/api/arr/{app}/connection` | save a connection for `sonarr` or `radarr`: `{url, api_key}`. A missing or empty `api_key` keeps the saved one. Tubarr tests it against the arr first and saves only when the arr answers (502 otherwise), then syncs at once. Answers the connection with the arr's `version`. 422 while the config file sets that arr |

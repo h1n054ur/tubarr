@@ -20,6 +20,7 @@ use crate::{
     auth::{AuthConfig, AuthFile},
     channels::{self, ChannelInfo, Channels},
     drafts::{DraftSettings, Drafts},
+    egress::{EgressName, NamedEgress},
     matcher::FilmSettings,
     network::OutboundProxy,
     play::{MAX_HEAD_BYTES, PlayConfig},
@@ -130,6 +131,15 @@ struct NetworkFile {
     proxy: Option<String>,
     /// A file holding the proxy URL, so a user name and password stay out of the config.
     proxy_file: Option<PathBuf>,
+    egress: Vec<EgressFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct EgressFile {
+    name: String,
+    proxy: Option<String>,
+    proxy_file: Option<PathBuf>,
 }
 
 /// The `[network]` section, checked.
@@ -138,30 +148,65 @@ pub struct Network {
     /// Every request toward YouTube and Google's video hosts goes through it. `None` sends them
     /// straight out, as before the setting existed.
     pub proxy: Option<OutboundProxy>,
+    /// `[[network.egress]]` in config order. Never holds `default`.
+    pub egress: Vec<NamedEgress>,
 }
 
 impl NetworkFile {
     fn check(self) -> Result<Network, ConfigError> {
-        let (key, raw) = match (self.proxy, self.proxy_file) {
-            (None, None) => return Ok(Network::default()),
+        let proxy = match (self.proxy, self.proxy_file) {
+            (None, None) => None,
             (Some(_), Some(_)) => {
                 return Err(invalid(
                     "network",
                     "set either proxy or proxy_file, not both",
                 ));
             }
-            (Some(raw), None) => ("network.proxy", raw),
+            (Some(raw), None) => Some(checked_proxy("network.proxy", &raw)?),
             (None, Some(path)) => {
                 let secret = read_secret("network.proxy_file", &path)?;
-                ("network.proxy_file", secret.expose().to_owned())
+                Some(checked_proxy("network.proxy_file", secret.expose())?)
             }
         };
-        let proxy = OutboundProxy::parse(&raw).map_err(|e| ConfigError::Invalid {
-            key,
-            reason: e.to_string(),
-        })?;
-        Ok(Network { proxy: Some(proxy) })
+
+        let mut egress: Vec<NamedEgress> = Vec::with_capacity(self.egress.len());
+        for entry in self.egress {
+            let key = "network.egress.name";
+            let name = EgressName::parse(&entry.name).map_err(|e| ConfigError::Invalid {
+                key,
+                reason: e.to_string(),
+            })?;
+            if name.is_default() {
+                return Err(invalid(key, "default is reserved for [network] proxy"));
+            }
+            if egress.iter().any(|entry| entry.name == name) {
+                return Err(invalid(key, "names an egress more than once"));
+            }
+            let proxy = match (entry.proxy, entry.proxy_file) {
+                (Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "network.egress",
+                        "set either proxy or proxy_file, not both",
+                    ));
+                }
+                (None, None) => return Err(invalid("network.egress", "set proxy or proxy_file")),
+                (Some(raw), None) => checked_proxy("network.egress.proxy", &raw)?,
+                (None, Some(path)) => {
+                    let secret = read_secret("network.egress.proxy_file", &path)?;
+                    checked_proxy("network.egress.proxy_file", secret.expose())?
+                }
+            };
+            egress.push(NamedEgress { name, proxy });
+        }
+        Ok(Network { proxy, egress })
     }
+}
+
+fn checked_proxy(key: &'static str, raw: &str) -> Result<OutboundProxy, ConfigError> {
+    OutboundProxy::parse(raw).map_err(|e| ConfigError::Invalid {
+        key,
+        reason: e.to_string(),
+    })
 }
 
 /// The `[metrics]` section as written.
@@ -2286,6 +2331,141 @@ mod tests {
         assert!(missing.contains("`network.proxy_file`"), "{missing}");
 
         let unknown = error_text("[network]\nproxies = \"x\"\n");
+        assert!(unknown.contains("proxies"), "{unknown}");
+    }
+
+    #[test]
+    fn named_egresses_parse_inline_and_from_a_file() {
+        let file = secret_file("http://alice:hunter2@10.0.0.9:3128\n");
+        let config = Config::from_toml(&format!(
+            "{MINIMAL}[network]\nproxy = \"socks5h://gw:1080\"\n\
+             [[network.egress]]\nname = \"uk\"\nproxy = \"socks5h://uk-gw:1080\"\n\
+             [[network.egress]]\nname = \"us-2\"\nproxy_file = {:?}\n",
+            file.path()
+        ))
+        .unwrap();
+        assert_eq!(
+            config.network.proxy.as_ref().unwrap().redacted(),
+            "socks5h://gw:1080"
+        );
+        let names: Vec<&str> = config
+            .network
+            .egress
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["uk", "us-2"]);
+        assert_eq!(
+            config.network.egress[0].proxy.redacted(),
+            "socks5h://uk-gw:1080"
+        );
+        assert_eq!(
+            config.network.egress[1].proxy.redacted(),
+            "http://10.0.0.9:3128"
+        );
+        assert!(
+            config.network.egress[1]
+                .proxy
+                .expose()
+                .starts_with("http://alice:hunter2@")
+        );
+        let debug = format!("{:?}", config.network);
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("alice"),
+            "{debug}"
+        );
+
+        // Named egresses work without a `[network] proxy`: `default` then goes straight out.
+        let config = Config::from_toml(&format!(
+            "{MINIMAL}[[network.egress]]\nname = \"uk\"\nproxy = \"http://uk-gw:3128\"\n"
+        ))
+        .unwrap();
+        assert!(config.network.proxy.is_none());
+        assert_eq!(config.network.egress.len(), 1);
+    }
+
+    #[test]
+    fn no_named_egresses_by_default() {
+        let config = Config::from_toml(MINIMAL).unwrap();
+        assert!(config.network.egress.is_empty());
+        let config = Config::from_toml(&format!(
+            "{MINIMAL}[network]\nproxy = \"socks5h://gw:1080\"\n"
+        ))
+        .unwrap();
+        assert!(config.network.egress.is_empty());
+    }
+
+    #[test]
+    fn named_egress_errors_name_the_key_and_never_the_value() {
+        let file = secret_file("socks5://gw:1080");
+        let both = error_text(&format!(
+            "[[network.egress]]\nname = \"uk\"\nproxy = \"socks5://alice:hunter2@gw:1080\"\nproxy_file = {:?}\n",
+            file.path()
+        ));
+        assert!(
+            both.contains("`network.egress`") && both.contains("not both"),
+            "{both}"
+        );
+        assert!(!both.contains("hunter2"), "{both}");
+
+        let neither = error_text("[[network.egress]]\nname = \"uk\"\n");
+        assert!(neither.contains("`network.egress`"), "{neither}");
+        assert!(neither.contains("proxy or proxy_file"), "{neither}");
+
+        for name in ["UK", "u k", "", "ü", &"a".repeat(33), "uk_1"] {
+            let text = error_text(&format!(
+                "[[network.egress]]\nname = {name:?}\nproxy = \"http://alice:hunter2@gw:3128\"\n"
+            ));
+            assert!(text.contains("`network.egress.name`"), "{name:?}: {text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        assert!(
+            Config::from_toml(&format!(
+                "{MINIMAL}[[network.egress]]\nname = \"{}\"\nproxy = \"http://gw:3128\"\n",
+                "a".repeat(32)
+            ))
+            .is_ok(),
+            "32 characters is the most, not too many"
+        );
+
+        let reserved =
+            error_text("[[network.egress]]\nname = \"default\"\nproxy = \"http://gw:3128\"\n");
+        assert!(reserved.contains("`network.egress.name`"), "{reserved}");
+        assert!(reserved.contains("reserved"), "{reserved}");
+
+        let duplicate = error_text(
+            "[[network.egress]]\nname = \"uk\"\nproxy = \"http://gw:3128\"\n\
+             [[network.egress]]\nname = \"uk\"\nproxy = \"http://gw2:3128\"\n",
+        );
+        assert!(duplicate.contains("`network.egress.name`"), "{duplicate}");
+        assert!(duplicate.contains("more than once"), "{duplicate}");
+
+        let scheme = error_text(
+            "[[network.egress]]\nname = \"uk\"\nproxy = \"ftp://alice:hunter2@gw:21\"\n",
+        );
+        assert!(scheme.contains("`network.egress.proxy`"), "{scheme}");
+        assert!(scheme.contains("`ftp` is not supported"), "{scheme}");
+        assert!(!scheme.contains("hunter2"), "{scheme}");
+
+        let bad_file = secret_file("gopher://alice:hunter2@gw");
+        let from_file = error_text(&format!(
+            "[[network.egress]]\nname = \"uk\"\nproxy_file = {:?}\n",
+            bad_file.path()
+        ));
+        assert!(
+            from_file.contains("`network.egress.proxy_file`"),
+            "{from_file}"
+        );
+        assert!(!from_file.contains("hunter2"), "{from_file}");
+
+        let missing = error_text(
+            "[[network.egress]]\nname = \"uk\"\nproxy_file = \"/nonexistent/tubarr-egress\"\n",
+        );
+        assert!(missing.contains("`network.egress.proxy_file`"), "{missing}");
+
+        let unknown = error_text(
+            "[[network.egress]]\nname = \"uk\"\nproxy = \"http://gw:3128\"\nproxies = \"x\"\n",
+        );
         assert!(unknown.contains("proxies"), "{unknown}");
     }
 

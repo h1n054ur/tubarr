@@ -12,6 +12,7 @@ pub mod binaries;
 pub mod channels;
 pub mod config;
 pub mod drafts;
+pub mod egress;
 pub mod health;
 pub mod healthcheck;
 pub mod hooks;
@@ -47,6 +48,7 @@ use crate::{
     binaries::{BinaryManager, Tool},
     config::Config,
     drafts::DraftHelper,
+    egress::Egresses,
     health::{Events, Health},
     hooks::Thumbs,
     jellyfin::Jellyfin,
@@ -96,6 +98,8 @@ pub struct AppState {
     pub jellyfin: Option<Arc<Jellyfin>>,
     /// Fetches the YouTube thumbnails saved as episode images, see [`hooks::thumbs`].
     pub thumbs: Arc<Thumbs>,
+    /// Every egress, `default` first, with its own limiter and media client.
+    pub egresses: Arc<Egresses>,
 }
 
 impl AppState {
@@ -139,7 +143,11 @@ impl AppState {
             config.rate_limit.throttle_pause,
             proxy,
         )?);
+        let egresses = Arc::new(Egresses::new(&config, limiter.clone(), &ytdlp)?);
+        let activity = Arc::new(ActivityLog::new(db.clone()));
         let resolver = Resolver::new(ytdlp, limiter.clone(), db.clone())
+            .with_egresses(egresses.clone())
+            .with_activity(activity.clone())
             .with_policy(config.cache_policy())
             .with_throttle_pause(config.rate_limit.throttle_pause)
             .with_fallback(config.fallback_steps())
@@ -148,6 +156,7 @@ impl AppState {
         let health = Arc::new(Health::new(config.canary.clone(), events));
         let play = Arc::new(
             PlayState::new(resolver.clone(), config.play_config(), proxy)?
+                .with_egresses(egresses.clone())
                 .with_index_dir(config.play_index_dir())
                 .with_prebuild_store(db.clone())
                 .with_release_check(db.clone()),
@@ -160,7 +169,6 @@ impl AppState {
             wake,
         )
         .with_channel_heights(config.channels.assumed_heights());
-        let activity = Arc::new(ActivityLog::new(db.clone()));
         let push = match &config.api_key {
             _ if !config.arr.auto_push => None,
             None => {
@@ -219,6 +227,7 @@ impl AppState {
             auth,
             jellyfin,
             thumbs,
+            egresses,
         })
     }
 }
@@ -226,10 +235,11 @@ impl AppState {
 /// Builds the HTTP router.
 pub fn app(state: AppState) -> Router {
     let log = state.activity.clone();
+    let egresses = state.egresses.clone();
     let access = Arc::new(auth::PlayAccess::from_config(&state.config.auth));
     let play = play::router(state.play.clone())
         .layer(axum::middleware::from_fn(move |request, next| {
-            activity::record_play(log.clone(), request, next)
+            activity::record_play(log.clone(), egresses.clone(), request, next)
         }))
         .layer(axum::middleware::from_fn(move |request, next| {
             auth::play_guard(access.clone(), request, next)

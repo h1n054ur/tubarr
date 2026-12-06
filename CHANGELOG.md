@@ -2,6 +2,15 @@
 
 All notable changes to Tubarr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [semantic versioning](https://semver.org), on 0.x until 1.0 (see [the upgrade docs](https://tubarr.com/operations/backups-and-upgrades/#versions)).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- Register YouTube videos for playback through an ordered list of named proxies, with optional expiry and bulk updates through the admin API.
+- Health, metrics and Activity report which egresses worked, paused or moved a lookup on to another egress.
+
 ## [0.1.2] - 2026-12-03
 
 ### Changed

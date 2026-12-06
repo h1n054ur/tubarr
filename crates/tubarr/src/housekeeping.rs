@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use crate::{
     config::Config,
     play::table::{self, IndexUsage},
-    store::{Db, StoreError},
+    store::{Db, StoreError, unix_now},
 };
 
 /// Time between two passes. Rows cross a retention line one upload at a time, so a pass every few
@@ -28,6 +28,8 @@ pub struct Swept {
     pub grabs: u64,
     pub activity_events: u64,
     pub channel_videos: u64,
+    /// Registered videos past their `expires_at`.
+    pub registrations: u64,
     pub tables: IndexUsage,
 }
 
@@ -40,6 +42,7 @@ pub async fn run(db: Db, config: std::sync::Arc<Config>) {
                 grabs = s.grabs,
                 activity_events = s.activity_events,
                 channel_videos = s.channel_videos,
+                registrations = s.registrations,
                 tables = s.tables.files,
                 table_bytes = s.tables.bytes,
                 "housekeeping done"
@@ -65,6 +68,7 @@ pub async fn pass(db: &Db, config: &Config) -> Result<Swept, StoreError> {
         d => db.prune_channel_videos(d).await?,
     };
     let dir = config.play_index_dir();
+    let registrations = db.prune_registrations_at(unix_now(), Some(&dir)).await?;
     let (max_bytes, max_idle) = (config.play.index_max_bytes, config.play.index_max_idle);
     let tables = tokio::task::spawn_blocking(move || {
         table::sweep(&dir, max_bytes, max_idle, SystemTime::now())
@@ -75,6 +79,7 @@ pub async fn pass(db: &Db, config: &Config) -> Result<Swept, StoreError> {
         grabs,
         activity_events,
         channel_videos,
+        registrations,
         tables,
     })
 }

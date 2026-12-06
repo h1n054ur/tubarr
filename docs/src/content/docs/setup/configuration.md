@@ -334,7 +334,7 @@ A missing or wrong token answers 401. A client outside the allowed networks, whe
 
 ## `[network]`
 
-An outbound proxy for YouTube traffic, off by default. YouTube often answers cloud and VPS addresses with a bot check, so a host there can send Tubarr's YouTube requests out through a network it is allowed to use instead. When set, every request toward YouTube and Google's video hosts goes through it: yt-dlp gets it in its environment (`HTTPS_PROXY`, `ALL_PROXY` and the like, never on its command line), and so do the channel feeds, channel page lookups, episode thumbnails and the `/play` media and caption fetches. Sonarr, Radarr, Jellyfin, the notify webhook, OpenID Connect sign-in, the drafts lookups (through Sonarr and Radarr, and TVDB and TMDB directly when their keys are set) and the yt-dlp and deno downloads from GitHub never use it.
+An outbound proxy for YouTube traffic, off by default. YouTube often answers cloud and VPS addresses with a bot check, so a host there can send Tubarr's YouTube requests out through a network it is allowed to use instead. When set, Tubarr uses it by default for requests to YouTube and Google's video hosts. Tubarr passes it to yt-dlp in its environment (`HTTPS_PROXY`, `ALL_PROXY` and the like). The channel feeds, channel page lookups, episode thumbnails and default media and caption requests use it too. Sonarr, Radarr, Jellyfin, the notify webhook, OpenID Connect sign-in, the drafts lookups (through Sonarr and Radarr, and TVDB and TMDB directly when their keys are set) and the yt-dlp and deno downloads from GitHub never use it.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
@@ -346,6 +346,24 @@ With `socks5://` Tubarr's own requests look up YouTube's host names on this host
 Set one of the two, not both. A URL that does not parse, or a scheme not in the list, stops Tubarr at start. The user name and password never appear in the log, on the Health page or in error messages: those show only the scheme, host and port. With a proxy set, `GET /api/health` lists it as `outbound_proxy`. yt-dlp still reaches `localhost`, `127.0.0.1`, `::1` and the host of `[fallback] po_token_url` directly.
 
 Tubarr ignores the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables (which Docker can set for every container) for Sonarr, Radarr, Jellyfin, the notify webhook, OpenID Connect sign-in and the drafts lookups, so those always go direct. The yt-dlp and deno downloads from GitHub follow those variables, and so does the YouTube traffic while `[network]` is unset.
+
+### `[[network.egress]]`
+
+Add one entry for each named proxy. A registered video can use these names in its playback list. Every background lookup uses `default`, as do plays of released videos without an active registration.
+
+| Key | Type | What it does |
+|---|---|---|
+| `name` | string | 1 to 32 lowercase ASCII letters, digits or hyphens. Names must be unique. Tubarr reserves `default` for `[network] proxy` or the direct connection when that proxy is unset |
+| `proxy` | URL | an `http`, `https`, `socks5` or `socks5h` proxy URL |
+| `proxy_file` | secret file | a file holding the proxy URL on one line |
+
+Set exactly one of `proxy` and `proxy_file` per entry. Use `proxy_file` for a proxy with credentials.
+
+```toml
+[[network.egress]]
+name = "uk"
+proxy_file = "/run/secrets/tubarr_proxy_uk"
+```
 
 ## Keys for tests only
 

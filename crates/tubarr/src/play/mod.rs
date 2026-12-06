@@ -55,11 +55,13 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
+    activity::PlayEgresses,
+    egress::{EgressName, Egresses},
     metrics::METRICS,
     network::{self, OutboundProxy},
     ratelimit::Lane,
     resolver::{ResolveCache, ResolveError, Resolved, Resolver, StreamFormat},
-    store::Db,
+    store::{Db, unix_now},
 };
 use bmff::BmffError;
 use parts::PartsError;
@@ -71,7 +73,9 @@ use vfile::{
 };
 
 /// The client for googlevideo and the caption host. Connections stay open between fragments.
-fn media_client(proxy: Option<&OutboundProxy>) -> Result<reqwest::Client, reqwest::Error> {
+pub(crate) fn media_client(
+    proxy: Option<&OutboundProxy>,
+) -> Result<reqwest::Client, reqwest::Error> {
     let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
@@ -269,6 +273,7 @@ struct Prepared {
     /// [`PlayState::files`].
     key: String,
     parts: Vec<Resolved>,
+    lists: Vec<Vec<EgressName>>,
     file: Arc<VirtualFile>,
     /// The source file sizes of every part, as googlevideo reported them when the file was built.
     sizes: Vec<Sizes>,
@@ -348,6 +353,7 @@ impl FragmentCache {
 pub struct PlayState<C> {
     resolver: Arc<Resolver<C>>,
     client: reqwest::Client,
+    egresses: Arc<Egresses>,
     config: PlayConfig,
     files: Mutex<HashMap<String, Arc<Prepared>>>,
     /// One turn per file being built, so a burst of requests for one file builds it once while
@@ -367,7 +373,7 @@ pub struct PlayState<C> {
     /// Plays reading file heads or tables right now. Background reads wait while there are any.
     gate: PlayGate,
     prebuilds: Prebuilds,
-    /// The released, pinned and grabbed videos, the only ones served. `None` serves any id.
+    /// The store for registrations and released, pinned and grabbed videos. `None` serves any id.
     released: Option<Db>,
 }
 
@@ -388,6 +394,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     ) -> Result<Self, reqwest::Error> {
         let client = media_client(proxy)?;
         Ok(Self {
+            egresses: resolver.egresses().clone(),
             resolver,
             client,
             config,
@@ -410,6 +417,12 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         })
     }
 
+    pub fn with_egresses(mut self, egresses: Arc<Egresses>) -> Self {
+        self.client = egresses.default_entry().client.clone();
+        self.egresses = egresses;
+        self
+    }
+
     /// Keeps sample tables in `dir`, created when first needed.
     pub fn with_index_dir(mut self, dir: PathBuf) -> Self {
         self.index_dir = Some(dir);
@@ -423,16 +436,15 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         self
     }
 
-    /// Serves only the videos `db` holds as released, pinned or grabbed.
+    /// Serves the videos `db` holds as registered, released, pinned or grabbed.
     pub fn with_release_check(mut self, db: Db) -> Self {
         self.released = Some(db);
         self
     }
 
-    /// Adds the video of every table file in `index_dir` to the released videos. A table is only
-    /// ever read for a video that played or was grabbed, so this brings back the ids of `.strm`
-    /// files written before the list existed whose release and grab rows are gone since. Called
-    /// once at start, before `/play` serves.
+    /// Brings back the ids of older `.strm` files whose release and grab rows are gone but whose
+    /// sample tables remain. Tables of registered videos can come from a registered play, so those
+    /// ids stay out of this import. Called once at start, before `/play` serves.
     pub async fn remember_indexed_videos(&self) {
         let (Some(db), Some(dir)) = (&self.released, &self.index_dir) else {
             return;
@@ -447,19 +459,13 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         };
         let mut ids = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|n| n.ends_with(".tbt")) else {
-                continue;
-            };
-            if let Some((id, _)) = name.split_once('.')
-                && crate::resolver::is_video_id(id)
-            {
+            if let Some(id) = table::video_id(&entry.file_name()) {
                 ids.push(id.to_owned());
             }
         }
         ids.sort_unstable();
         ids.dedup();
-        match db.remember_released(&ids).await {
+        match db.remember_legacy_sample_tables(&ids).await {
             Ok(0) => {}
             Ok(added) => tracing::info!(
                 added,
@@ -469,22 +475,36 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         }
     }
 
-    /// `None` when every id may play, else the response that refuses them.
-    async fn refusal(&self, ids: &[String], peer: Option<IpAddr>) -> Option<Response> {
-        let db = self.released.as_ref()?;
-        match db.all_released(ids).await {
-            Ok(true) => None,
-            Ok(false) => {
+    /// The egress list for every part, or the response that refuses the play.
+    async fn allowed(
+        &self,
+        ids: &[String],
+        peer: Option<IpAddr>,
+    ) -> Result<Vec<Vec<EgressName>>, StatusCode> {
+        let Some(db) = &self.released else {
+            return Ok(vec![vec![EgressName::default()]; ids.len()]);
+        };
+        let configured = |name: &EgressName| {
+            if self.egresses.get(name).is_some() {
+                true
+            } else {
+                tracing::warn!(egress = %name, "registered egress is no longer configured");
+                false
+            }
+        };
+        match db.play_egress_with(ids, unix_now(), configured).await {
+            Ok(Some(lists)) => Ok(lists),
+            Ok(None) => {
                 tracing::debug!(
                     video_ids = ids.join(","),
                     ?peer,
                     "play refused, not a released video"
                 );
-                Some((StatusCode::NOT_FOUND, "not found").into_response())
+                Err(StatusCode::NOT_FOUND)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "play refused, cannot read the released videos");
-                Some(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                Err(StatusCode::SERVICE_UNAVAILABLE)
             }
         }
     }
@@ -492,6 +512,18 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// The client for YouTube, shared with the caption downloads so they reuse its connections.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    fn client_for(&self, egress: &EgressName) -> Result<&reqwest::Client, FetchError> {
+        if egress.is_default() {
+            return Ok(self.client());
+        }
+        self.egresses
+            .get(egress)
+            .map(|entry| &entry.client)
+            .ok_or_else(|| {
+                FetchError::Other(format!("media egress {egress} is no longer configured"))
+            })
     }
 
     fn lock_files(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Prepared>>> {
@@ -520,10 +552,23 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// A built file for these lookups if one exists. Lookups with new URLs for the same formats
     /// reuse the old file, since the bytes behind them are the same. A re-encode keeps the format
     /// ids, so when yt-dlp gave no size the new URLs are asked for theirs.
-    async fn reuse(&self, key: &str, parts: &[Resolved]) -> Option<Arc<Prepared>> {
+    async fn reuse(
+        &self,
+        key: &str,
+        parts: &[Resolved],
+        lists: &[Vec<EgressName>],
+    ) -> Option<Arc<Prepared>> {
         let known = self.lock_files().get(key).cloned()?;
         if known.parts == parts {
-            return Some(known);
+            if known.lists == lists {
+                return Some(known);
+            }
+            let p = Arc::new(Prepared {
+                lists: lists.to_vec(),
+                ..Prepared::clone(&known)
+            });
+            self.remember(p.clone());
+            return Some(p);
         }
         let same = known.parts.len() == parts.len()
             && known
@@ -542,6 +587,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let p = Arc::new(Prepared {
             key: key.to_owned(),
             parts: parts.to_vec(),
+            lists: lists.to_vec(),
             checked: None,
             ..Prepared::clone(&known)
         });
@@ -555,10 +601,11 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     async fn prepare_at(
         &self,
         ids: &[String],
+        lists: &[Vec<EgressName>],
         layout: Layout,
         start: impl Fn(u64) -> Option<u64>,
     ) -> Result<Arc<Prepared>, PlayError> {
-        let p = self.prepare(ids, layout).await?;
+        let p = self.prepare(ids, lists, layout).await?;
         let in_head = start(p.file.size()).is_some_and(|s| s < p.file.head().len() as u64);
         if !in_head || !p.stale(self.resolver.now()) {
             return Ok(p);
@@ -571,7 +618,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                     "a source changed size, building the file again"
                 );
                 self.forget(&p.key);
-                self.prepare(ids, layout).await
+                self.prepare(ids, lists, layout).await
             }
         }
     }
@@ -586,7 +633,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             let sizes = match self.probe(part).await {
                 Err(FetchError::Refused(status)) => {
                     tracing::info!(video_id = %part.meta.id, %status, "stream URL refused before the header was served, looking the video up again");
-                    let fresh = match self.refreshed(part).await {
+                    let fresh = match self.refreshed(part, &p.lists[i]).await {
                         Err(PlayError::FormatsChanged) => return Ok(None),
                         other => other?,
                     };
@@ -608,37 +655,49 @@ impl<C: ResolveCache + 'static> PlayState<C> {
 
     /// The sizes of a part's two source files, from a one-byte read of each.
     async fn probe(&self, part: &Resolved) -> Result<Sizes, FetchError> {
-        let (video, audio) =
-            tokio::try_join!(self.fetch(&part.video, 0, 0), self.fetch(&part.audio, 0, 0))?;
+        let (video, audio) = tokio::try_join!(
+            self.fetch(&part.egress, &part.video, 0, 0),
+            self.fetch(&part.egress, &part.audio, 0, 0)
+        )?;
         Ok(Sizes {
             video: video.1,
             audio: audio.1,
         })
     }
 
-    /// Looks up every part (each through the shared limiter) and builds or reuses their file.
-    async fn prepare(&self, ids: &[String], layout: Layout) -> Result<Arc<Prepared>, PlayError> {
+    /// Looks up every part and builds or reuses their file.
+    async fn prepare(
+        &self,
+        ids: &[String],
+        lists: &[Vec<EgressName>],
+        layout: Layout,
+    ) -> Result<Arc<Prepared>, PlayError> {
         let mut key = ids.join(",");
         if layout == Layout::AudioOnly {
             key.push_str("/audio");
         }
-        let parts = self.resolve_parts(ids).await?;
-        if let Some(p) = self.reuse(&key, &parts).await {
+        let mut parts = self.resolve_parts(ids, lists).await?;
+        if let Some(p) = self.reuse(&key, &parts, lists).await {
             return Ok(p);
         }
-        let _building = self.building.take(&key).await;
-        // A build that ran meanwhile may have refreshed refused URLs and cached the new lookup, so
-        // ask again (from the cache) instead of hitting the same refusal and refreshing once more.
-        let parts = self.resolve_parts(ids).await?;
-        if let Some(p) = self.reuse(&key, &parts).await {
-            return Ok(p);
+        let building = self.building.take(&key).await;
+        if building.contended || self.lock_files().contains_key(&key) {
+            // Another build may have finished with refreshed URLs since the first lookup.
+            parts = self.resolve_parts(ids, lists).await?;
+            if let Some(p) = self.reuse(&key, &parts, lists).await {
+                return Ok(p);
+            }
         }
         let _slot = self.build_slot().await;
-        let (parts, indexes): (Vec<Resolved>, Vec<PartIndex>) =
-            try_join_all(parts.iter().map(|r| self.index_part(r)))
-                .await?
-                .into_iter()
-                .unzip();
+        let (parts, indexes): (Vec<Resolved>, Vec<PartIndex>) = try_join_all(
+            parts
+                .iter()
+                .zip(lists)
+                .map(|(r, list)| self.index_part(r, list)),
+        )
+        .await?
+        .into_iter()
+        .unzip();
         let file = VirtualFile::build(&indexes, layout)?;
         let sizes = indexes
             .iter()
@@ -657,6 +716,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let p = Arc::new(Prepared {
             key,
             parts,
+            lists: lists.to_vec(),
             file: Arc::new(file),
             sizes,
             checked: Some(self.resolver.now()),
@@ -665,23 +725,32 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         Ok(p)
     }
 
-    async fn resolve_parts(&self, ids: &[String]) -> Result<Vec<Resolved>, PlayError> {
+    async fn resolve_parts(
+        &self,
+        ids: &[String],
+        lists: &[Vec<EgressName>],
+    ) -> Result<Vec<Resolved>, PlayError> {
         let wait = self.config.max_lookup_wait;
         Ok(try_join_all(
             ids.iter()
-                .map(|id| self.resolver.resolve_for_play(id, wait)),
+                .zip(lists)
+                .map(|(id, list)| self.resolver.resolve_for_play_through(id, list, wait)),
         )
         .await?)
     }
 
     /// The indexes of one part, looking it up again once if its URLs have expired.
-    async fn index_part(&self, resolved: &Resolved) -> Result<(Resolved, PartIndex), PlayError> {
+    async fn index_part(
+        &self,
+        resolved: &Resolved,
+        list: &[EgressName],
+    ) -> Result<(Resolved, PartIndex), PlayError> {
         match self.read_part(resolved, Lane::Play).await {
             Err(PlayError::Expired) => {
                 tracing::info!(video_id = %resolved.meta.id, "stream URL refused while reading its header, looking the video up again");
                 let fresh = self
                     .resolver
-                    .refresh(resolved, self.config.max_lookup_wait)
+                    .refresh_through(resolved, list, self.config.max_lookup_wait)
                     .await?;
                 let index = self.read_part(&fresh, Lane::Play).await?;
                 Ok((fresh, index))
@@ -694,8 +763,8 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     async fn read_part(&self, resolved: &Resolved, lane: Lane) -> Result<PartIndex, PlayError> {
         let id = &resolved.meta.id;
         let (video, audio) = tokio::try_join!(
-            self.read_track(id, &resolved.video, lane),
-            self.read_track(id, &resolved.audio, lane)
+            self.read_track(id, &resolved.egress, &resolved.video, lane),
+            self.read_track(id, &resolved.egress, &resolved.audio, lane)
         )?;
         Ok(PartIndex { video, audio })
     }
@@ -703,11 +772,14 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     async fn read_track(
         &self,
         video_id: &str,
+        egress: &EgressName,
         format: &StreamFormat,
         lane: Lane,
     ) -> Result<TrackData, PlayError> {
-        let (index, size) = self.read_index(format, lane).await?;
-        let table = self.read_table(video_id, format, &index, lane).await?;
+        let (index, size) = self.read_index(egress, format, lane).await?;
+        let table = self
+            .read_table(video_id, egress, format, &index, lane)
+            .await?;
         Ok(TrackData {
             moov: index.moov,
             table,
@@ -720,6 +792,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     async fn read_table(
         &self,
         video_id: &str,
+        egress: &EgressName,
         format: &StreamFormat,
         index: &TrackIndex,
         lane: Lane,
@@ -754,7 +827,9 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let mut reads = stream::iter(moof_spans(&index.fragments))
             .map(|(span, frags)| async move {
                 self.gate.wait(lane).await;
-                let bytes = self.get_range(format, span.start, span.end - 1).await?;
+                let bytes = self
+                    .get_range(egress, format, span.start, span.end - 1)
+                    .await?;
                 Ok::<_, PlayError>((span.start, frags, bytes))
             })
             .buffered(MOOF_READS);
@@ -772,7 +847,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
                         requests += 1;
                         self.gate.wait(lane).await;
                         let end = f.offset + size as u64 - 1;
-                        let moof = self.get_range(format, f.offset, end).await?;
+                        let moof = self.get_range(egress, format, f.offset, end).await?;
                         bmff::parse_moof(&moof, f.offset, defaults)?
                     }
                 };
@@ -793,7 +868,13 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             self.prebuilds.table_read();
         }
         if let Some(path) = &path
-            && let Err(e) = table::store(path, &fingerprint, &table).await
+            && let Err(e) = table::store_checked(
+                path,
+                &fingerprint,
+                &table,
+                self.released.as_ref().map(|db| (db, video_id)),
+            )
+            .await
         {
             tracing::warn!(video_id, path = %path.display(), error = %e, "cannot keep the sample table");
         }
@@ -803,6 +884,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// The index of a source file and its size as googlevideo reports it.
     async fn read_index(
         &self,
+        egress: &EgressName,
         format: &StreamFormat,
         lane: Lane,
     ) -> Result<(TrackIndex, Option<u64>), PlayError> {
@@ -810,7 +892,7 @@ impl<C: ResolveCache + 'static> PlayState<C> {
         let mut want = self.config.probe_bytes;
         loop {
             self.gate.wait(lane).await;
-            let (head, size) = self.fetch(format, 0, want - 1).await?;
+            let (head, size) = self.fetch(egress, format, 0, want - 1).await?;
             match TrackIndex::parse(&head)? {
                 Parsed::Index(index) => return Ok((index, size)),
                 Parsed::NeedBytes(n) if n > want && n <= MAX_HEAD_BYTES => want = n,
@@ -858,21 +940,23 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     /// the end of a small file); fragment reads check the length themselves.
     async fn get_range(
         &self,
+        egress: &EgressName,
         format: &StreamFormat,
         start: u64,
         end: u64,
     ) -> Result<Bytes, FetchError> {
-        Ok(self.fetch(format, start, end).await?.0)
+        Ok(self.fetch(egress, format, start, end).await?.0)
     }
 
     /// [`Self::get_range`] with the size of the whole file, from the answer's Content-Range.
     async fn fetch(
         &self,
+        egress: &EgressName,
         format: &StreamFormat,
         start: u64,
         end: u64,
     ) -> Result<(Bytes, Option<u64>), FetchError> {
-        let mut request = self.client.get(&format.url);
+        let mut request = self.client_for(egress)?.get(&format.url);
         for (name, value) in &format.http_headers {
             if let (Ok(name), Ok(value)) = (
                 header::HeaderName::from_bytes(name.as_bytes()),
@@ -949,11 +1033,13 @@ impl<C: ResolveCache + 'static> PlayState<C> {
             }
             Ok(())
         };
-        let bytes = match self.fetch(&pick(part), f.offset, end).await {
+        let bytes = match self.fetch(&part.egress, &pick(part), f.offset, end).await {
             Err(FetchError::Refused(status)) => {
                 tracing::info!(video_id = %key.0, %status, "stream URL refused, looking the video up again");
-                let fresh = self.refreshed(part).await?;
-                let (bytes, size) = self.fetch(&pick(&fresh), f.offset, end).await?;
+                let fresh = self.refreshed(part, &prepared.lists[f.part]).await?;
+                let (bytes, size) = self
+                    .fetch(&fresh.egress, &pick(&fresh), f.offset, end)
+                    .await?;
                 resized(size)?;
                 self.swap_part(current, f.part, fresh);
                 bytes
@@ -977,12 +1063,19 @@ impl<C: ResolveCache + 'static> PlayState<C> {
     }
 
     /// New URLs for a part whose old ones expired. The layout stays, so the formats must match.
-    async fn refreshed(&self, stale: &Resolved) -> Result<Resolved, PlayError> {
+    async fn refreshed(
+        &self,
+        stale: &Resolved,
+        list: &[EgressName],
+    ) -> Result<Resolved, PlayError> {
         let fresh = self
             .resolver
-            .refresh(stale, self.config.max_lookup_wait)
+            .refresh_through(stale, list, self.config.max_lookup_wait)
             .await?;
-        if fresh.video.url == stale.video.url && fresh.audio.url == stale.audio.url {
+        if fresh.egress == stale.egress
+            && fresh.video.url == stale.video.url
+            && fresh.audio.url == stale.audio.url
+        {
             return Err(PlayError::Expired);
         }
         if !same_formats(stale, &fresh) {
@@ -1086,13 +1179,18 @@ impl<K: std::hash::Hash + Eq + Clone> Turns<K> {
         Q: ToOwned<Owned = K> + ?Sized,
     {
         let key = key.to_owned();
-        let lock = lock(&self.locks).entry(key.clone()).or_default().clone();
+        let (lock, contended) = {
+            let mut locks = lock(&self.locks);
+            let contended = locks.contains_key(&key);
+            (locks.entry(key.clone()).or_default().clone(), contended)
+        };
         let guard = lock.clone().lock_owned().await;
         Turn {
             turns: self,
             key,
             lock,
             guard: Some(guard),
+            contended,
         }
     }
 }
@@ -1104,6 +1202,7 @@ struct Turn<'a, K: std::hash::Hash + Eq> {
     key: K,
     lock: Arc<tokio::sync::Mutex<()>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    contended: bool,
 }
 
 impl<K: std::hash::Hash + Eq> Drop for Turn<'_, K> {
@@ -1253,16 +1352,20 @@ async fn serve<C: ResolveCache + 'static>(
     let prepared = match parts::parse(&video_id) {
         Ok(ids) => {
             let peer = crate::auth::peer_ip(extensions);
-            if let Some(refused) = state.refusal(&ids, peer).await {
-                return refused;
-            }
+            let lists = match state.allowed(&ids, peer).await {
+                Ok(lists) => lists,
+                Err(StatusCode::NOT_FOUND) => {
+                    return (StatusCode::NOT_FOUND, "not found").into_response();
+                }
+                Err(status) => return status.into_response(),
+            };
             if method == Method::GET {
                 match state.stream_slot() {
                     Some(s) => slot = Some(s),
                     None => return busy(&video_id, &state, peer),
                 }
             }
-            state.prepare_at(&ids, layout, start).await
+            state.prepare_at(&ids, &lists, layout, start).await
         }
         Err(e) => Err(e.into()),
     };
@@ -1270,6 +1373,13 @@ async fn serve<C: ResolveCache + 'static>(
         Ok(p) => p,
         Err(e) => return error_response(&video_id, &e, &state),
     };
+    let played = PlayEgresses(
+        prepared
+            .parts
+            .iter()
+            .map(|part| part.egress.clone())
+            .collect(),
+    );
     let size = prepared.file.size();
     let range = parse_range(range_header, size);
     tracing::debug!(video_id, ?range, %method, ?layout, "play");
@@ -1278,7 +1388,7 @@ async fn serve<C: ResolveCache + 'static>(
         RangeRequest::Full => (StatusCode::OK, 0, size.saturating_sub(1)),
         RangeRequest::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end),
         RangeRequest::Unsatisfiable => {
-            return (
+            let mut response = (
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [
                     (header::CONTENT_RANGE, format!("bytes */{size}")),
@@ -1286,10 +1396,13 @@ async fn serve<C: ResolveCache + 'static>(
                 ],
             )
                 .into_response();
+            response.extensions_mut().insert(played);
+            return response;
         }
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
     let mut builder = Response::builder()
+        .extension(played)
         .status(status)
         .header(
             header::CONTENT_TYPE,
@@ -1346,7 +1459,9 @@ fn error_response<C: ResolveCache + 'static>(
             | ResolveError::NoFormats { .. }
             | ResolveError::Live => StatusCode::NOT_FOUND,
             ResolveError::AgeRestricted(_) => StatusCode::FORBIDDEN,
-            ResolveError::GeoBlocked(_) => StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            ResolveError::GeoBlocked(_) | ResolveError::ProxyRefused(_) => {
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+            }
             ResolveError::Busy(wait) => {
                 tracing::info!(video_id, error = %e, "play refused, its lookup would wait too long");
                 return (
@@ -1440,6 +1555,28 @@ fn parse_range(value: Option<&HeaderValue>, size: u64) -> RangeRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ratelimit::RateLimiter,
+        resolver::{MemoryCache, YtDlp},
+    };
+
+    #[test]
+    fn an_unknown_media_egress_returns_bad_gateway() {
+        let resolver = Arc::new(Resolver::new(
+            YtDlp::new("unused"),
+            Arc::new(RateLimiter::new(Default::default())),
+            MemoryCache::new(),
+        ));
+        let play = PlayState::new(resolver, PlayConfig::default(), None).unwrap();
+        let egress = EgressName::parse("unknown").unwrap();
+
+        let error = play.client_for(&egress).expect_err("unknown media egress");
+
+        assert_eq!(
+            error_response("0eD-GQCutAU", &error.into(), &play).status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
 
     fn range(v: &str, size: u64) -> RangeRequest {
         parse_range(Some(&HeaderValue::from_str(v).unwrap()), size)

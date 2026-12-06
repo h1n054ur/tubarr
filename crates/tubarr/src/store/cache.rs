@@ -11,7 +11,10 @@ use sqlx::types::Json;
 
 use super::channel_videos::take_uploaded_at;
 use super::{Db, StoreError};
-use crate::resolver::{ResolveCache, Resolved, StreamFormat, Subtitle, VideoMeta};
+use crate::{
+    egress::EgressName,
+    resolver::{ResolveCache, Resolved, StreamFormat, Subtitle, VideoMeta},
+};
 
 /// The stream half of a lookup, kept as JSON in `resolve_cache.formats`.
 #[derive(Serialize, Deserialize)]
@@ -21,6 +24,8 @@ struct Streams {
     subtitles: Vec<Subtitle>,
     /// The URLs' own `expire=`, Unix seconds.
     url_expires_at: Option<i64>,
+    #[serde(default)]
+    egress: EgressName,
 }
 
 /// A subtitle track as kept with the metadata. No address, those expire with the streams.
@@ -97,6 +102,7 @@ impl Db {
             audio: resolved.audio.clone(),
             subtitles: resolved.subtitles.clone(),
             url_expires_at: resolved.expires_at.map(unix_secs),
+            egress: resolved.egress.clone(),
         };
 
         let mut tx = self.pool.begin().await?;
@@ -156,6 +162,7 @@ impl Db {
                     .url_expires_at
                     .and_then(|s| u64::try_from(s).ok())
                     .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s))),
+                egress: streams.egress,
             },
         ))
     }
@@ -320,6 +327,7 @@ mod tests {
                 url: "https://www.youtube.com/api/timedtext?lang=ur&fmt=vtt".to_owned(),
             }],
             expires_at: UNIX_EPOCH.checked_add(Duration::from_secs(url_expiry as u64)),
+            egress: Default::default(),
         }
     }
 

@@ -8,6 +8,7 @@ mod dry_run;
 mod mappings;
 pub(crate) mod paging;
 mod playability;
+mod registered;
 mod system;
 mod transfer;
 pub mod ui;
@@ -82,6 +83,13 @@ pub fn router() -> Router<AppState> {
         .route("/admin/api/arr/{app}/wiring", post(arr_connections::wiring))
         .route("/admin/api/arr/push-released", post(system::push_released))
         .merge(crate::drafts::router())
+        .route("/admin/api/registered", get(registered::list))
+        .route(
+            "/admin/api/registered/{video_id}",
+            axum::routing::put(registered::put).delete(registered::delete),
+        )
+        .route("/admin/api/registered/bulk", post(registered::bulk))
+        .route("/admin/api/egress", get(registered::egress))
         .route("/admin/api/{*rest}", any(not_found))
 }
 

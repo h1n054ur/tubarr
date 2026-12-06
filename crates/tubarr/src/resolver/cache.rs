@@ -123,6 +123,7 @@ mod tests {
             audio: stream("140"),
             subtitles: Vec::new(),
             expires_at,
+            egress: Default::default(),
         }
     }
 

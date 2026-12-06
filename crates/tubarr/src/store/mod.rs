@@ -17,6 +17,7 @@ mod match_inputs;
 mod pins;
 mod playlists;
 mod prebuild_queue;
+mod registered;
 mod released;
 mod releases;
 mod root_folders;
@@ -51,6 +52,7 @@ pub use mappings::{Mapping, MappingKind, MatchOptions, NewMapping, PlaylistMode}
 pub use pins::{Pin, PinTarget, replace_pin};
 pub use playlists::PlaylistItem;
 pub use prebuild_queue::QueuedPrebuild;
+pub use registered::{NewRegistration, Registration};
 pub use releases::{EpisodeFilter, NewRelease, ReleaseKind, StoredRelease};
 pub use root_folders::RootFolderRow;
 pub use unmatched::{MatchCounts, NewUnmatched, Unmatched, UnmatchedState};

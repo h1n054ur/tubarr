@@ -88,6 +88,16 @@ Things to know:
 
 If you can pick between the two, the proxy is the smaller change. It leaves your containers as they are and covers only the YouTube traffic.
 
+## Egresses
+
+Each [registered video](../../reference/admin-api/#registered-videos-and-egresses) has an ordered list of egresses. Add named proxies under [`[[network.egress]]`](../../setup/configuration/#networkegress) and use those names in the list. `default` uses the proxy under `[network]` when set. Otherwise it uses the normal connection.
+
+Googlevideo binds stream URLs to the IP address that asked for them. Tubarr looks up a video and fetches its media through the same egress. It tries the registration's list in order and moves on only after a country restriction, a VPN or proxy refusal, or a bot check. If an egress worked for this video before and is still on the list, Tubarr tries it first. A registration whose entire list has been removed from the config returns 404.
+
+Each egress has its own lookup budget. A bot check or a 429 pauses that egress for `[rate_limit] throttle_pause`. A 429 ends the lookup. For throttled responses, Tubarr uses the default limiter for `Retry-After`.
+
+`GET /api/health` and `GET /admin/api/egress` show the pauses, last successes and last refusals, with proxy credentials omitted. A named egress that's paused or has refused a lookup since its last success can degrade Health. Prometheus reports `tubarr_egress_plays_total` and `tubarr_egress_resolve_failures_total` by egress, and `tubarr_egress_fallbacks_total` by refusal kind (`geo`, `proxy` or `bot`).
+
 ## What Tubarr does when YouTube pushes back
 
 This is deliberate. When yt-dlp gets a 429 or a bot check, Tubarr stops asking for a while rather than sending more lookups that would likely be refused too.

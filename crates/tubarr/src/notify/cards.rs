@@ -23,6 +23,7 @@ fn kind_label(kind: ErrorKind) -> &'static str {
         ErrorKind::InvalidId => "The video id is not valid",
         ErrorKind::Unavailable => "YouTube says the video is unavailable",
         ErrorKind::GeoBlocked => "The video is blocked in this country",
+        ErrorKind::ProxyRefused => "YouTube refused the VPN or proxy",
         ErrorKind::RateLimited => "YouTube said too many requests",
         ErrorKind::BotCheck => "YouTube asked for a sign-in check",
         ErrorKind::AgeRestricted => "The video is age restricted",

@@ -16,6 +16,7 @@ use super::{FAILURES_BEFORE_UPDATE, canary::CanaryReport, dirs};
 use crate::{
     AppState, api, auth,
     binaries::{Tool, ToolStatus},
+    egress::EgressStatus,
     jellyfin::JellyfinHealth,
     matcher::MatcherHealth,
     play::{
@@ -67,6 +68,7 @@ pub struct HealthReport {
     /// `[network] proxy` as `scheme://host:port`, never with its credentials. Null when YouTube
     /// traffic goes straight out.
     pub outbound_proxy: Option<String>,
+    pub egresses: Vec<EgressStatus>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -170,6 +172,23 @@ impl HealthReport {
         if limiter.paused_for.is_some() {
             degraded.push("lookups are paused after YouTube pushed back".to_owned());
         }
+        let egresses = state.egresses.status();
+        for egress in egresses.iter().filter(|egress| !egress.name.is_default()) {
+            let name = &egress.name;
+            if let Some(paused) = egress.paused_for_secs {
+                let seconds = paused.ceil();
+                degraded.push(format!(
+                    "egress {name}: paused for {seconds}s after YouTube pushed back"
+                ));
+            } else if let Some(refusal) = &egress.last_refusal
+                && refusal.at > egress.last_success.unwrap_or(0)
+            {
+                degraded.push(format!(
+                    "egress {name}: refused ({}) since its last success",
+                    refusal.kind
+                ));
+            }
+        }
         let (status, reasons) = if !failing.is_empty() {
             failing.extend(degraded);
             (Overall::Failing, failing)
@@ -225,6 +244,7 @@ impl HealthReport {
                 .proxy
                 .as_ref()
                 .map(|p| p.redacted().to_owned()),
+            egresses,
         }
     }
 }

@@ -663,6 +663,7 @@ async fn the_database_supplies_kept_metadata_and_height() {
         audio: stream("140", None),
         subtitles: vec![],
         expires_at: Some(SystemTime::now() + Duration::from_secs(6 * 3600)),
+        egress: Default::default(),
     };
     let now = tubarr::store::unix_now();
     db.store_resolved(&resolved, now, now + 3600).await.unwrap();
